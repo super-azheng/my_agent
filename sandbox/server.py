@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Minimal Docker sandbox backend.
+
+Design goals (see docs/architecture.md):
+- One Docker container per sandbox, created on demand, destroyed explicitly.
+- Model-generated code is untrusted: no network, dropped capabilities,
+  read-only root filesystem, CPU/memory/pids limits, execution timeout.
+- Bearer-token authentication on every endpoint except /health.
+- Python standard library only, so the host needs no pip installs.
+"""
+import json
+import os
+import re
+import secrets
+import subprocess
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+TOKEN = os.environ.get("SANDBOX_TOKEN", "")
+IMAGE = os.environ.get("SANDBOX_IMAGE", "python:3.12-slim")
+WORKSPACE_ROOT = Path(os.environ.get("SANDBOX_WORKSPACE_ROOT", "/var/lib/my-agent/workspaces"))
+PORT = int(os.environ.get("SANDBOX_PORT", "8765"))
+CPUS = os.environ.get("SANDBOX_CPUS", "0.5")
+MEMORY = os.environ.get("SANDBOX_MEMORY", "512m")
+PIDS_LIMIT = os.environ.get("SANDBOX_PIDS_LIMIT", "128")
+DEFAULT_TIMEOUT = 30
+MAX_TIMEOUT = 120
+MAX_OUTPUT_CHARS = 20000
+
+SANDBOX_ID_RE = re.compile(r"^[a-f0-9]{12}$")
+sandboxes = {}  # id -> {"created_at": float}
+
+
+def container_name(sandbox_id: str) -> str:
+    return f"my-agent-sandbox-{sandbox_id}"
+
+
+def workspace_dir(sandbox_id: str) -> Path:
+    return WORKSPACE_ROOT / sandbox_id
+
+
+def run_docker(args, timeout=60):
+    return subprocess.run(
+        ["docker", *args], capture_output=True, text=True, timeout=timeout
+    )
+
+
+def create_sandbox():
+    sandbox_id = uuid.uuid4().hex[:12]
+    ws = workspace_dir(sandbox_id)
+    ws.mkdir(parents=True, exist_ok=True)
+    # Container runs as uid 1000; make the workspace writable by it.
+    os.chown(ws, 1000, 1000)
+    result = run_docker([
+        "run", "-d",
+        "--name", container_name(sandbox_id),
+        "--network", "none",
+        "--cpus", CPUS,
+        "--memory", MEMORY,
+        "--memory-swap", MEMORY,
+        "--pids-limit", PIDS_LIMIT,
+        "--read-only",
+        "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--user", "1000:1000",
+        "-v", f"{ws}:/workspace",
+        "-w", "/workspace",
+        IMAGE,
+        "sleep", "infinity",
+    ])
+    if result.returncode != 0:
+        raise RuntimeError(f"docker run failed: {result.stderr.strip()[:500]}")
+    sandboxes[sandbox_id] = {"created_at": time.time()}
+    return sandbox_id
+
+
+def destroy_sandbox(sandbox_id: str):
+    run_docker(["rm", "-f", container_name(sandbox_id)], timeout=30)
+    sandboxes.pop(sandbox_id, None)
+
+
+def exec_in_sandbox(sandbox_id: str, command: str, timeout: int):
+    timeout = max(1, min(int(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT))
+    started = time.time()
+    try:
+        result = subprocess.run(
+            ["docker", "exec", container_name(sandbox_id),
+             "timeout", "--signal=KILL", str(timeout),
+             "sh", "-c", command],
+            capture_output=True, text=True, timeout=timeout + 15,
+        )
+        return {
+            "exit_code": result.returncode,
+            "stdout": result.stdout[:MAX_OUTPUT_CHARS],
+            "stderr": result.stderr[:MAX_OUTPUT_CHARS],
+            "timed_out": result.returncode in (124, 137),
+            "duration_ms": int((time.time() - started) * 1000),
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "exit_code": None,
+            "stdout": "",
+            "stderr": "execution timed out and was killed",
+            "timed_out": True,
+            "duration_ms": int((time.time() - started) * 1000),
+        }
+
+
+def safe_workspace_path(sandbox_id: str, relative: str) -> Path:
+    """Resolve a path inside the sandbox workspace, rejecting escapes."""
+    base = workspace_dir(sandbox_id).resolve()
+    target = (base / relative).resolve()
+    if base != target and base not in target.parents:
+        raise ValueError("path escapes workspace")
+    return target
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):  # keep stdout clean; systemd journals it
+        print(f"{self.command} {self.path}", flush=True)
+
+    def send_json(self, status, payload):
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length == 0:
+            return {}
+        return json.loads(self.rfile.read(length).decode())
+
+    def authorized(self):
+        if not TOKEN:
+            return False
+        header = self.headers.get("Authorization", "")
+        return secrets.compare_digest(header, f"Bearer {TOKEN}")
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self.send_json(200, {"ok": True, "sandboxes": len(sandboxes)})
+        if not self.authorized():
+            return self.send_json(401, {"error": "unauthorized"})
+        m = re.match(r"^/sandboxes/([a-f0-9]{12})/files$", self.path)
+        if m:
+            return self.list_files(m.group(1))
+        return self.send_json(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self.authorized():
+            return self.send_json(401, {"error": "unauthorized"})
+        try:
+            body = self.read_json()
+        except (ValueError, UnicodeDecodeError):
+            return self.send_json(400, {"error": "invalid json"})
+        if self.path == "/sandboxes":
+            try:
+                sandbox_id = create_sandbox()
+            except Exception as exc:  # noqa: BLE001 - report to caller
+                return self.send_json(500, {"error": str(exc)})
+            return self.send_json(201, {"sandbox_id": sandbox_id})
+        m = re.match(r"^/sandboxes/([a-f0-9]{12})/(exec|files/read|files/write)$", self.path)
+        if not m:
+            return self.send_json(404, {"error": "not found"})
+        sandbox_id, action = m.group(1), m.group(2)
+        if sandbox_id not in sandboxes:
+            return self.send_json(404, {"error": "sandbox not found"})
+        if action == "exec":
+            command = body.get("command", "")
+            if not command:
+                return self.send_json(400, {"error": "command is required"})
+            return self.send_json(200, exec_in_sandbox(
+                sandbox_id, command, body.get("timeout", DEFAULT_TIMEOUT)))
+        if action == "files/write":
+            return self.write_file(sandbox_id, body)
+        return self.read_file(sandbox_id, body)
+
+    def do_DELETE(self):
+        if not self.authorized():
+            return self.send_json(401, {"error": "unauthorized"})
+        m = re.match(r"^/sandboxes/([a-f0-9]{12})$", self.path)
+        if not m:
+            return self.send_json(404, {"error": "not found"})
+        destroy_sandbox(m.group(1))
+        return self.send_json(200, {"ok": True})
+
+    def list_files(self, sandbox_id):
+        if sandbox_id not in sandboxes:
+            return self.send_json(404, {"error": "sandbox not found"})
+        base = workspace_dir(sandbox_id)
+        files = []
+        for path in sorted(base.rglob("*")):
+            if path.is_file():
+                files.append({
+                    "path": str(path.relative_to(base)),
+                    "size": path.stat().st_size,
+                })
+        return self.send_json(200, {"files": files})
+
+    def write_file(self, sandbox_id, body):
+        try:
+            target = safe_workspace_path(sandbox_id, body.get("path", ""))
+        except ValueError as exc:
+            return self.send_json(400, {"error": str(exc)})
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(body.get("content", ""), encoding="utf-8")
+        os.chown(target, 1000, 1000)
+        return self.send_json(200, {"ok": True, "path": body.get("path", "")})
+
+    def read_file(self, sandbox_id, body):
+        try:
+            target = safe_workspace_path(sandbox_id, body.get("path", ""))
+        except ValueError as exc:
+            return self.send_json(400, {"error": str(exc)})
+        if not target.is_file():
+            return self.send_json(404, {"error": "file not found"})
+        return self.send_json(200, {
+            "path": body.get("path", ""),
+            "content": target.read_text(encoding="utf-8", errors="replace")[:MAX_OUTPUT_CHARS],
+        })
+
+
+def main():
+    if not TOKEN:
+        raise SystemExit("SANDBOX_TOKEN environment variable is required")
+    WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print(f"sandbox backend listening on :{PORT}, image={IMAGE}", flush=True)
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
