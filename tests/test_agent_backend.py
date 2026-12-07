@@ -1,0 +1,144 @@
+import json
+
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage
+
+import backend
+
+
+class FakeSandbox:
+    def __init__(self):
+        self.commands = []
+        self.files = {}
+        self.closed = False
+
+    def ensure_sandbox(self):
+        return {"sandbox_id": "fake"}
+
+    def exec(self, command, timeout=60):
+        self.commands.append(command)
+        return {"exit_code": 0, "stdout": "y" * 500, "stderr": ""}
+
+    def write_file(self, path, content):
+        self.files[path] = content
+        return {"ok": True, "path": path}
+
+    def read_file(self, path):
+        return {"path": path, "content": self.files.get(path, "")}
+
+    def close(self):
+        self.closed = True
+        return {"ok": True}
+
+
+class FakeModel(FakeMessagesListChatModel):
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+
+def call(name, args, cid):
+    return {"name": name, "args": args, "id": cid, "type": "tool_call"}
+
+
+def make_session(tmp_path, monkeypatch, conv="c1"):
+    monkeypatch.setattr(backend, "LOG_ROOT", tmp_path)
+    return backend.AgentSession(conv, FakeSandbox())
+
+
+def test_plan_crud_and_json_file(tmp_path, monkeypatch):
+    session = make_session(tmp_path, monkeypatch)
+    tools = {t.name: t for t in backend.build_tools(session)}
+    tools["plan_set"].invoke({"steps_json": json.dumps([
+        {"seq": 1, "content": "a", "status": "todo"},
+        {"seq": 2, "content": "b", "status": "todo"}])})
+    assert session.plan_path.exists()
+    assert session.plan_path.suffix == ".json"
+    tools["plan_update_step"].invoke({"seq": 1, "status": "done"})
+    plan = json.loads(tools["plan_get"].invoke({}))
+    assert plan["steps"][0]["status"] == "done"
+    assert plan["steps"][1]["status"] == "todo"
+
+
+def test_full_react_flow_terminate_summary_files(tmp_path, monkeypatch):
+    session = make_session(tmp_path, monkeypatch)
+    model = FakeModel(responses=[
+        AIMessage(content="计划", tool_calls=[call("plan_set", {
+            "steps_json": json.dumps(
+                [{"seq": 1, "content": "run", "status": "doing"}])}, "1")]),
+        AIMessage(content="执行", tool_calls=[call(
+            "exec_command", {"command": "echo hi"}, "2")]),
+        AIMessage(content="", tool_calls=[call("terminate", {
+            "summary": "done", "files_json": '["out.txt"]'}, "3")]),
+    ])
+    result = backend.run_agent(model, session, "task")
+    assert result["status"] == "terminated"
+    assert result["summary"] == "done"
+    assert result["files"] == ["out.txt"]
+    assert result["progress"] == ["计划", "执行"]
+    # session directory isolation inside sandbox
+    assert "sessions/c1" in session.sandbox.commands[0]
+
+
+def test_observation_truncated_full_result_logged(tmp_path, monkeypatch):
+    session = make_session(tmp_path, monkeypatch)
+    seen = {}
+
+    class CheckingModel(FakeModel):
+        def _generate(self, messages, stop=None, run_manager=None, **kw):
+            for m in messages:
+                if m.type == "tool":
+                    seen["obs_len"] = len(m.content)
+            return super()._generate(messages, stop, run_manager, **kw)
+
+    model = CheckingModel(responses=[
+        AIMessage(content="", tool_calls=[call(
+            "exec_command", {"command": "big"}, "1")]),
+        AIMessage(content="", tool_calls=[call("terminate", {
+            "summary": "ok"}, "2")]),
+    ])
+    backend.run_agent(model, session, "task")
+    assert seen["obs_len"] <= 200
+    assert "y" * 500 in session.log_path.read_text(encoding="utf-8")
+
+
+def test_log_search_grep(tmp_path, monkeypatch):
+    session = make_session(tmp_path, monkeypatch)
+    session.log("tool_result", {"tool": "exec", "full_result": "needle here"})
+    session.log("tool_result", {"tool": "exec", "full_result": "other"})
+    hits = session.search_log("needle")["hits"]
+    assert len(hits) == 1 and "needle" in hits[0]
+
+
+def test_tool_attempt_limit_three(tmp_path, monkeypatch):
+    session = make_session(tmp_path, monkeypatch)
+    responses = [AIMessage(content="", tool_calls=[call(
+        "exec_command", {"command": "fail"}, str(i))]) for i in range(4)]
+    responses.append(AIMessage(content="", tool_calls=[call(
+        "terminate", {"summary": "give up"}, "9")]))
+    result = backend.run_agent(FakeModel(responses=responses), session, "t")
+    assert result["status"] == "terminated"
+    assert len(session.sandbox.commands) == 3  # 4th blocked
+    assert "attempted more than 3" in session.log_path.read_text(
+        encoding="utf-8")
+
+
+def test_max_cycles_summary(tmp_path, monkeypatch):
+    session = make_session(tmp_path, monkeypatch)
+    responses = [AIMessage(content="thinking", tool_calls=[])
+                 for _ in range(5)]
+    result = backend.run_agent(FakeModel(responses=responses), session, "t",
+                               max_cycles=3)
+    assert result["status"] == "max_cycles"
+    assert result["cycles"] == 3
+    assert "plan" in result
+
+
+def test_sandbox_file_tools_and_close(tmp_path, monkeypatch):
+    session = make_session(tmp_path, monkeypatch)
+    tools = {t.name: t for t in backend.build_tools(session)}
+    tools["write_file"].invoke({"path": "a.txt", "content": "hello"})
+    out = json.loads(tools["read_file"].invoke({"path": "a.txt"}))
+    assert out["content"] == "hello"
+    tools["create_sandbox"].invoke({})
+    tools["close_sandbox"].invoke({})
+    assert session.sandbox.closed is True
