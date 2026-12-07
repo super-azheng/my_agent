@@ -26,7 +26,7 @@ except ImportError:  # Python < 3.7 on older hosts
 from pathlib import Path
 
 TOKEN = os.environ.get("SANDBOX_TOKEN", "")
-IMAGE = os.environ.get("SANDBOX_IMAGE", "python:3.12-slim")
+IMAGE = os.environ.get("SANDBOX_IMAGE", "my-agent-sandbox:latest")
 WORKSPACE_ROOT = Path(os.environ.get("SANDBOX_WORKSPACE_ROOT", "/var/lib/my-agent/workspaces"))
 PORT = int(os.environ.get("SANDBOX_PORT", "8765"))
 CPUS = os.environ.get("SANDBOX_CPUS", "0.5")
@@ -79,12 +79,25 @@ def create_sandbox():
     sandbox_id = uuid.uuid4().hex[:12]
     ws = workspace_dir(sandbox_id)
     ws.mkdir(parents=True, exist_ok=True)
+    (ws / ".home").mkdir(exist_ok=True)
+    (ws / ".cache").mkdir(exist_ok=True)
     # Container runs as uid 1000; make the workspace writable by it.
-    os.chown(ws, 1000, 1000)
+    for path in (ws, ws / ".home", ws / ".cache"):
+        os.chown(path, 1000, 1000)
     result = run_docker([
         "run", "-d",
         "--name", container_name(sandbox_id),
-        "--network", "none",
+        "--network", os.environ.get("SANDBOX_NETWORK", "sandbox-net"),
+        # Only egress is the whitelist proxy (npm / pip / git domains).
+        "-e", "HTTP_PROXY=http://172.30.0.1:8766",
+        "-e", "HTTPS_PROXY=http://172.30.0.1:8766",
+        "-e", "http_proxy=http://172.30.0.1:8766",
+        "-e", "https_proxy=http://172.30.0.1:8766",
+        "-e", "NO_PROXY=localhost,127.0.0.1",
+        # Root fs is read-only; caches must live in the workspace.
+        "-e", "HOME=/workspace/.home",
+        "-e", "npm_config_cache=/workspace/.cache/npm",
+        "-e", "PIP_CACHE_DIR=/workspace/.cache/pip",
         "--cpus", CPUS,
         "--memory", MEMORY,
         "--memory-swap", MEMORY,

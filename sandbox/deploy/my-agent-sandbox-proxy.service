@@ -1,0 +1,13 @@
+[Unit]
+Description=my_agent sandbox whitelist proxy
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/my-agent/sandbox/proxy.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
