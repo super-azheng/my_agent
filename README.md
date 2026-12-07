@@ -31,7 +31,6 @@ my_agent/
 | POST | `/sandboxes/{id}/exec` | 在沙盒里执行命令，body: `{"command": "...", "timeout": 30}` |
 | POST | `/sandboxes/{id}/files/write` | 写工作区文件，body: `{"path": "...", "content": "..."}` |
 | POST | `/sandboxes/{id}/files/read` | 读工作区文件，body: `{"path": "..."}` |
-| GET | `/sandboxes/{id}/files` | 列工作区文件 |
 | DELETE | `/sandboxes/{id}` | 销毁沙盒 |
 
 部署见 `sandbox/deploy/`。

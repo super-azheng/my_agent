@@ -15,7 +15,14 @@ import secrets
 import subprocess
 import time
 import uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
+try:
+    from http.server import ThreadingHTTPServer
+except ImportError:  # Python < 3.7 on older hosts
+    from socketserver import ThreadingMixIn
+
+    class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+        daemon_threads = True
 from pathlib import Path
 
 TOKEN = os.environ.get("SANDBOX_TOKEN", "")
@@ -23,11 +30,12 @@ IMAGE = os.environ.get("SANDBOX_IMAGE", "python:3.12-slim")
 WORKSPACE_ROOT = Path(os.environ.get("SANDBOX_WORKSPACE_ROOT", "/var/lib/my-agent/workspaces"))
 PORT = int(os.environ.get("SANDBOX_PORT", "8765"))
 CPUS = os.environ.get("SANDBOX_CPUS", "0.5")
-MEMORY = os.environ.get("SANDBOX_MEMORY", "512m")
+MEMORY = os.environ.get("SANDBOX_MEMORY", "1g")
 PIDS_LIMIT = os.environ.get("SANDBOX_PIDS_LIMIT", "128")
 DEFAULT_TIMEOUT = 30
 MAX_TIMEOUT = 120
 MAX_OUTPUT_CHARS = 20000
+STORAGE_LIMIT_BYTES = int(os.environ.get("SANDBOX_STORAGE_BYTES", str(5 * 1024**3)))
 
 SANDBOX_ID_RE = re.compile(r"^[a-f0-9]{12}$")
 sandboxes = {}  # id -> {"created_at": float}
@@ -41,13 +49,33 @@ def workspace_dir(sandbox_id: str) -> Path:
     return WORKSPACE_ROOT / sandbox_id
 
 
-def run_docker(args, timeout=60):
+def workspace_usage_bytes(sandbox_id: str) -> int:
+    base = workspace_dir(sandbox_id)
+    total = 0
+    for path in base.rglob("*"):
+        if path.is_file():
+            try:
+                total += path.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def run_capture(args, timeout):
+    # capture_output/text kwargs need Python 3.7+; host runs 3.6.
     return subprocess.run(
-        ["docker", *args], capture_output=True, text=True, timeout=timeout
+        args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        universal_newlines=True, timeout=timeout,
     )
 
 
+def run_docker(args, timeout=60):
+    return run_capture(["docker", *args], timeout=timeout)
+
+
 def create_sandbox():
+    if sandboxes:
+        raise RuntimeError("sandbox limit reached: at most 1 sandbox")
     sandbox_id = uuid.uuid4().hex[:12]
     ws = workspace_dir(sandbox_id)
     ws.mkdir(parents=True, exist_ok=True)
@@ -83,14 +111,16 @@ def destroy_sandbox(sandbox_id: str):
 
 
 def exec_in_sandbox(sandbox_id: str, command: str, timeout: int):
+    if workspace_usage_bytes(sandbox_id) > STORAGE_LIMIT_BYTES:
+        return {"exit_code": None, "stdout": "", "stderr": "sandbox storage limit exceeded (5GB)", "timed_out": False, "duration_ms": 0}
     timeout = max(1, min(int(timeout or DEFAULT_TIMEOUT), MAX_TIMEOUT))
     started = time.time()
     try:
-        result = subprocess.run(
+        result = run_capture(
             ["docker", "exec", container_name(sandbox_id),
              "timeout", "--signal=KILL", str(timeout),
              "sh", "-c", command],
-            capture_output=True, text=True, timeout=timeout + 15,
+            timeout=timeout + 15,
         )
         return {
             "exit_code": result.returncode,
@@ -147,9 +177,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"ok": True, "sandboxes": len(sandboxes)})
         if not self.authorized():
             return self.send_json(401, {"error": "unauthorized"})
-        m = re.match(r"^/sandboxes/([a-f0-9]{12})/files$", self.path)
-        if m:
-            return self.list_files(m.group(1))
         return self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
@@ -162,6 +189,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/sandboxes":
             try:
                 sandbox_id = create_sandbox()
+            except RuntimeError as exc:
+                status = 409 if "limit reached" in str(exc) else 500
+                return self.send_json(status, {"error": str(exc)})
             except Exception as exc:  # noqa: BLE001 - report to caller
                 return self.send_json(500, {"error": str(exc)})
             return self.send_json(201, {"sandbox_id": sandbox_id})
@@ -208,8 +238,11 @@ class Handler(BaseHTTPRequestHandler):
             target = safe_workspace_path(sandbox_id, body.get("path", ""))
         except ValueError as exc:
             return self.send_json(400, {"error": str(exc)})
+        content = body.get("content", "")
+        if workspace_usage_bytes(sandbox_id) + len(content.encode()) > STORAGE_LIMIT_BYTES:
+            return self.send_json(413, {"error": "sandbox storage limit exceeded (5GB)"})
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(body.get("content", ""), encoding="utf-8")
+        target.write_text(content, encoding="utf-8")
         os.chown(target, 1000, 1000)
         return self.send_json(200, {"ok": True, "path": body.get("path", "")})
 
