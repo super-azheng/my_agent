@@ -62,6 +62,7 @@ def test_plan_crud_and_json_file(tmp_path, monkeypatch):
 def test_full_react_flow_terminate_summary_files(tmp_path, monkeypatch):
     session = make_session(tmp_path, monkeypatch)
     model = FakeModel(responses=[
+        AIMessage(content='{"needs_plan": true, "intent": "task"}'),
         AIMessage(content="计划", tool_calls=[call("plan_set", {
             "steps_json": json.dumps(
                 [{"seq": 1, "content": "run", "status": "doing"}])}, "1")]),
@@ -91,6 +92,8 @@ def test_observation_truncated_full_result_logged(tmp_path, monkeypatch):
             return super()._generate(messages, stop, run_manager, **kw)
 
     model = CheckingModel(responses=[
+        AIMessage(content='{"needs_plan": true, "intent": "task"}'),
+        AIMessage(content='{"needs_plan": true, "intent": "task"}'),
         AIMessage(content="", tool_calls=[call(
             "exec_command", {"command": "big"}, "1")]),
         AIMessage(content="", tool_calls=[call("terminate", {
@@ -118,7 +121,8 @@ def test_tool_attempt_limit_three(tmp_path, monkeypatch):
             return {"exit_code": 1, "stdout": "", "stderr": "boom"}
 
     session.sandbox = FailingSandbox()
-    responses = [AIMessage(content="", tool_calls=[call(
+    responses = [AIMessage(content='{"needs_plan": true, "intent": "t"}')]
+    responses += [AIMessage(content="", tool_calls=[call(
         "exec_command", {"command": "fail"}, str(i))]) for i in range(4)]
     responses.append(AIMessage(content="", tool_calls=[call(
         "terminate", {"summary": "give up"}, "9")]))
@@ -131,8 +135,9 @@ def test_tool_attempt_limit_three(tmp_path, monkeypatch):
 
 def test_max_cycles_summary(tmp_path, monkeypatch):
     session = make_session(tmp_path, monkeypatch)
-    responses = [AIMessage(content="thinking", tool_calls=[])
-                 for _ in range(5)]
+    responses = [AIMessage(content='{"needs_plan": true, "intent": "t"}')]
+    responses += [AIMessage(content="thinking", tool_calls=[])
+                  for _ in range(5)]
     result = backend.run_agent(FakeModel(responses=responses), session, "t",
                                max_cycles=3)
     assert result["status"] == "max_cycles"
@@ -177,7 +182,8 @@ def test_multiple_plans_and_latest_update(tmp_path, monkeypatch):
 
 def test_no_plan_message(tmp_path, monkeypatch):
     session = make_session(tmp_path, monkeypatch)
-    model = FakeModel(responses=[AIMessage(content="你好", tool_calls=[call(
-        "terminate", {"summary": "你好"}, "1")])])
+    model = FakeModel(responses=[AIMessage(content=json.dumps(
+        {"needs_plan": False, "intent": "greeting",
+         "direct_answer": "你好"}))])
     result = backend.run_agent(model, session, "你好")
     assert result["plans"] == []

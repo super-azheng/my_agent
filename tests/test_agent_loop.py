@@ -39,6 +39,7 @@ def tool_call(name, args, call_id):
 
 def main():
     responses = [
+        AIMessage(content='{"needs_plan": true, "intent": "task"}'),
         AIMessage(content="先制定计划", tool_calls=[tool_call(
             "plan_set",
             {"steps_json": json.dumps([

@@ -264,13 +264,47 @@ def build_tools(session):
             write_file, create_sandbox, close_sandbox, search_log, terminate]
 
 
+INTENT_PROMPT = """Judge the user's intent before anything else.
+Reply with ONLY a JSON object:
+{"needs_plan": true/false, "intent": "one sentence",
+ "direct_answer": "answer if needs_plan is false, else empty"}
+needs_plan is true only when executing requires tools or multiple
+steps. Simple questions, chat, explanations: needs_plan false."""
+
+
+def judge_intent(model, session, user_message):
+    """First step for every message: intent + whether a plan is needed."""
+    try:
+        reply = model.invoke([SystemMessage(content=INTENT_PROMPT),
+                              HumanMessage(content=user_message)])
+        text = reply.content if isinstance(reply.content, str) else ""
+        start, end = text.find("{"), text.rfind("}")
+        verdict = json.loads(text[start:end + 1])
+        verdict = {"needs_plan": bool(verdict.get("needs_plan")),
+                   "intent": str(verdict.get("intent", "")),
+                   "direct_answer": str(verdict.get("direct_answer", ""))}
+    except Exception as exc:
+        verdict = {"needs_plan": True, "intent": "",
+                   "direct_answer": "", "judge_error": str(exc)}
+    session.log("intent", verdict)
+    return verdict
+
+
 def run_agent(model, session, user_message, max_cycles=MAX_CYCLES):
     """Explicit Plan + ReAct loop. Returns a result dict for the UI."""
+    verdict = judge_intent(model, session, user_message)
+    if not verdict["needs_plan"] and verdict["direct_answer"]:
+        session.log("user", user_message)
+        return {"status": "terminated", "cycles": 0, "progress": [],
+                "plan": session.latest_plan(), "plans": [],
+                "intent": verdict["intent"], "needs_plan": False,
+                "summary": verdict["direct_answer"], "files": []}
     tools = build_tools(session)
     tools_by_name = {t.name: t for t in tools}
     bound = model.bind_tools(tools)
     messages = [SystemMessage(content=SYSTEM_PROMPT),
-                HumanMessage(content=user_message)]
+                HumanMessage(content="Intent: {}\n\n{}".format(
+                    verdict["intent"], user_message))]
     session.log("user", user_message)
     progress = []
 
@@ -318,6 +352,7 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES):
             return {"status": "terminated", "cycles": cycle,
                     "progress": progress, "plan": session.latest_plan(),
                     "plans": session.touched_plans(),
+                    "intent": verdict["intent"], "needs_plan": True,
                     **session.terminated}
 
     return {"status": "max_cycles", "cycles": max_cycles,
