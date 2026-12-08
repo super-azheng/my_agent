@@ -279,11 +279,20 @@ read/write files, and run multi-step tasks with a plan. Simple
 questions, chat, explanations: needs_plan false."""
 
 
-def judge_intent(model, session, user_message):
+def _multimodal(text, images):
+    if not images:
+        return text
+    parts=[{"type":"text","text":text or "请看这张图片"}]
+    for img in images:
+        parts.append({"type":"image_url","image_url":{"url":img}})
+    return parts
+
+
+def judge_intent(model, session, user_message, images=None):
     """First step for every message: intent + whether a plan is needed."""
     try:
         reply = model.invoke([SystemMessage(content=INTENT_PROMPT),
-                              HumanMessage(content=user_message)])
+                              HumanMessage(content=_multimodal(user_message, images))])
         text = reply.content if isinstance(reply.content, str) else ""
         start, end = text.find("{"), text.rfind("}")
         verdict = json.loads(text[start:end + 1])
@@ -297,9 +306,9 @@ def judge_intent(model, session, user_message):
     return verdict
 
 
-def run_agent(model, session, user_message, max_cycles=MAX_CYCLES):
+def run_agent(model, session, user_message, max_cycles=MAX_CYCLES, images=None):
     """Explicit Plan + ReAct loop. Returns a result dict for the UI."""
-    verdict = judge_intent(model, session, user_message)
+    verdict = judge_intent(model, session, user_message, images)
     if not verdict["needs_plan"] and verdict["direct_answer"]:
         session.log("user", user_message)
         return {"status": "terminated", "cycles": 0, "progress": [],
@@ -310,8 +319,9 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES):
     tools_by_name = {t.name: t for t in tools}
     bound = model.bind_tools(tools)
     messages = [SystemMessage(content=SYSTEM_PROMPT),
-                HumanMessage(content="Intent: {}\n\n{}".format(
-                    verdict["intent"], user_message))]
+                HumanMessage(content=_multimodal(
+                    "Intent: {}\n\n{}".format(verdict["intent"], user_message),
+                    images))]
     session.log("user", user_message)
     progress = []
 

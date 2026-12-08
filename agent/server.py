@@ -61,7 +61,7 @@ class Handler(BaseHTTPRequestHandler):
                            api_key=cfg["api_key"], temperature=0)
         session = AgentSession(body.get("conversation_id", "default"), sandbox)
         try:
-            result = run_agent(model, session, body.get("message", ""))
+            result = run_agent(model, session, body.get("message", ""), images=body.get("images") or None)
         except Exception as exc:
             return self.send_json(500, {"error": type(exc).__name__,
                                         "detail": str(exc)[:500]})
