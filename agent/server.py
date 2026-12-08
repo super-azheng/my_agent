@@ -44,7 +44,7 @@ class Handler(BaseHTTPRequestHandler):
         parts = self.path.strip("/").split("/")
         if len(parts) == 3 and parts[0] == "conversations" and parts[2] == "plan":
             session = AgentSession(parts[1], sandbox)
-            return self.send_json(200, session.read_plan())
+            return self.send_json(200, session.read_plans())
         return self.send_json(404, {"error": "not found"})
 
     def do_POST(self):

@@ -158,3 +158,26 @@ def test_file_tools_scoped_to_session_dir(tmp_path, monkeypatch):
     assert "sessions/c1/hello.py" in session.sandbox.files
     tools["write_file"].invoke({"path": "shared/x.txt", "content": "s"})
     assert "shared/x.txt" in session.sandbox.files
+
+
+def test_multiple_plans_and_latest_update(tmp_path, monkeypatch):
+    session = make_session(tmp_path, monkeypatch)
+    tools = {t.name: t for t in backend.build_tools(session)}
+    p1 = json.loads(tools["plan_create"].invoke({"steps_json": json.dumps(
+        [{"seq": 1, "content": "a", "status": "todo"}])}))
+    p2 = json.loads(tools["plan_create"].invoke({"steps_json": json.dumps(
+        [{"seq": 1, "content": "b", "status": "todo"}])}))
+    assert p1["plan_id"] == 1 and p2["plan_id"] == 2
+    tools["plan_update_step"].invoke({"seq": 1, "status": "done"})
+    plans = session.read_plans()["plans"]
+    assert plans[0]["steps"][0]["status"] == "todo"
+    assert plans[1]["steps"][0]["status"] == "done"
+    assert session.plan_path.name == "plans.json"
+
+
+def test_no_plan_message(tmp_path, monkeypatch):
+    session = make_session(tmp_path, monkeypatch)
+    model = FakeModel(responses=[AIMessage(content="你好", tool_calls=[call(
+        "terminate", {"summary": "你好"}, "1")])])
+    result = backend.run_agent(model, session, "你好")
+    assert result["plans"] == []

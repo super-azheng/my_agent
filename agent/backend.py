@@ -30,15 +30,20 @@ OBSERVATION_LIMIT = 200
 MAX_TOOL_ATTEMPTS = 3
 
 SYSTEM_PROMPT = """You are a Plan + ReAct agent.
-First, use the plan tools to write an overall plan (steps with sequence
-number, content, status). Then loop: think, call a tool, observe.
-Update plan step statuses as you go. A tool may be attempted at most
-3 times; after each failure, adjust before retrying. If a step fails
-3 times, revise the plan or terminate. When the task is complete,
-call the terminate tool with a summary and the list of files produced.
-Tool observations are truncated to 200 characters; full results are in
-the log files and can be retrieved with the log search tool.
-Text you output normally is shown to the user as progress."""
+First judge whether the user's message needs a plan. Simple questions
+or chat that need no tools: answer directly and call terminate with
+your answer as the summary, without creating a plan. Tasks that need
+tools or multiple steps: create a new plan with plan_create (steps
+with sequence number, content, status), or if the message continues
+or changes the latest existing plan, modify that latest plan instead.
+Then loop: think, call a tool, observe. Update plan step statuses as
+you go. A tool may fail at most 3 consecutive times; after each
+failure, adjust before retrying. If a step fails 3 times, revise the
+plan or terminate. When done, call terminate with a summary and the
+list of files produced. Tool observations are truncated to 200
+characters; full results are in the log files and can be retrieved
+with the log search tool. Text you output normally is shown to the
+user as progress."""
 
 
 class SandboxClient:
@@ -108,7 +113,8 @@ class AgentSession:
         self.dir = LOG_ROOT / conversation_id
         self.dir.mkdir(parents=True, exist_ok=True)
         self.log_path = self.dir / "context.jsonl"
-        self.plan_path = self.dir / "plan.json"
+        self.plan_path = self.dir / "plans.json"
+        self.plans_touched = []
         self.terminated = None
         self.tool_attempts = {}
 
@@ -117,16 +123,55 @@ class AgentSession:
         with open(self.log_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
-    def read_plan(self):
+    def read_plans(self):
         if self.plan_path.exists():
             return json.loads(self.plan_path.read_text(encoding="utf-8"))
-        return {"steps": []}
+        return {"plans": []}
 
-    def write_plan(self, plan):
+    def write_plans(self, data):
         self.plan_path.write_text(
-            json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
-        self.log("plan", plan)
+            json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.log("plans", data)
+        return data
+
+    def create_plan(self, steps):
+        data = self.read_plans()
+        plan = {"plan_id": len(data["plans"]) + 1, "steps": steps}
+        data["plans"].append(plan)
+        self.write_plans(data)
+        if plan["plan_id"] not in self.plans_touched:
+            self.plans_touched.append(plan["plan_id"])
         return plan
+
+    def latest_plan(self):
+        plans = self.read_plans()["plans"]
+        return plans[-1] if plans else {"plan_id": None, "steps": []}
+
+    def update_plan_step(self, plan_id, seq, status, content=""):
+        data = self.read_plans()
+        target = None
+        for plan in data["plans"]:
+            if plan_id is None or plan["plan_id"] == plan_id:
+                target = plan
+        if target is None:
+            return {"error": "plan not found"}
+        for step in target["steps"]:
+            if step.get("seq") == seq:
+                step["status"] = status
+                if content:
+                    step["content"] = content
+        self.write_plans(data)
+        if target["plan_id"] not in self.plans_touched:
+            self.plans_touched.append(target["plan_id"])
+        return target
+
+    def touched_plans(self):
+        plans = {p["plan_id"]: p for p in self.read_plans()["plans"]}
+        return [plans[i] for i in self.plans_touched if i in plans]
+
+    # Back-compat helpers
+    def read_plan(self):
+        return self.latest_plan()
 
     def search_log(self, keyword):
         hits = []
@@ -139,28 +184,30 @@ class AgentSession:
 
 def build_tools(session):
     @tool
+    def plan_create(steps_json: str) -> str:
+        """Create a new plan for this message. steps_json: JSON list of
+        {"seq": int, "content": str, "status": "todo|doing|done|failed"}.
+        Returns the plan with its plan_id."""
+        return json.dumps(session.create_plan(json.loads(steps_json)),
+                          ensure_ascii=False)
+
+    @tool
     def plan_set(steps_json: str) -> str:
-        """Set the overall plan. steps_json: JSON list of
-        {"seq": int, "content": str, "status": "todo|doing|done|failed"}."""
-        steps = json.loads(steps_json)
-        return json.dumps(session.write_plan({"steps": steps}),
+        """Alias of plan_create: create a new plan."""
+        return json.dumps(session.create_plan(json.loads(steps_json)),
                           ensure_ascii=False)
 
     @tool
     def plan_get() -> str:
-        """Get the current plan."""
-        return json.dumps(session.read_plan(), ensure_ascii=False)
+        """Get the latest plan."""
+        return json.dumps(session.latest_plan(), ensure_ascii=False)
 
     @tool
-    def plan_update_step(seq: int, status: str, content: str = "") -> str:
-        """Update one plan step's status (and optionally content)."""
-        plan = session.read_plan()
-        for step in plan["steps"]:
-            if step.get("seq") == seq:
-                step["status"] = status
-                if content:
-                    step["content"] = content
-        return json.dumps(session.write_plan(plan), ensure_ascii=False)
+    def plan_update_step(seq: int, status: str, content: str = "",
+                         plan_id: int = 0) -> str:
+        """Update a step in a plan (plan_id 0 = latest plan)."""
+        return json.dumps(session.update_plan_step(
+            plan_id or None, seq, status, content), ensure_ascii=False)
 
     @tool
     def exec_command(command: str, timeout: int = 60) -> str:
@@ -213,7 +260,7 @@ def build_tools(session):
                               "files": json.loads(files_json)}
         return json.dumps(session.terminated, ensure_ascii=False)
 
-    return [plan_set, plan_get, plan_update_step, exec_command, read_file,
+    return [plan_create, plan_set, plan_get, plan_update_step, exec_command, read_file,
             write_file, create_sandbox, close_sandbox, search_log, terminate]
 
 
@@ -269,11 +316,13 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES):
                                         tool_call_id=call["id"]))
         if session.terminated:
             return {"status": "terminated", "cycles": cycle,
-                    "progress": progress, "plan": session.read_plan(),
+                    "progress": progress, "plan": session.latest_plan(),
+                    "plans": session.touched_plans(),
                     **session.terminated}
 
     return {"status": "max_cycles", "cycles": max_cycles,
-            "progress": progress, "plan": session.read_plan(),
+            "progress": progress, "plan": session.latest_plan(),
+            "plans": session.touched_plans(),
             "summary": "Reached {} cycles. Plan state shows what is done, "
                        "not done, and still to do.".format(max_cycles),
             "files": []}
