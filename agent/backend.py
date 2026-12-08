@@ -253,6 +253,55 @@ def build_tools(session):
         """Search full tool results and context originals in the log file."""
         return json.dumps(session.search_log(keyword), ensure_ascii=False)
 
+
+    @tool
+    def web_search(query: str) -> str:
+        """Search the web. Returns titles, URLs and snippets."""
+        import re as _re
+        import urllib.parse as _up
+        url = "https://lite.duckduckgo.com/lite/?q=" + _up.quote(query)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "ignore")
+        except Exception as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        links = _re.findall(r'<a[^>]+href="([^"]+)"[^>]*class=.result-link.[^>]*>(.*?)</a>', html)
+        snippets = _re.findall(r"class=.result-snippet.[^>]*>(.*?)</td>", html, _re.S)
+        clean = lambda t: _re.sub(r"<[^>]+>", "", t).strip()
+        results = []
+        for i, (href, title) in enumerate(links[:8]):
+            results.append({"title": clean(title), "url": href,
+                            "snippet": clean(snippets[i]) if i < len(snippets) else ""})
+        return json.dumps({"query": query, "results": results}, ensure_ascii=False)
+
+    @tool
+    def web_fetch(url: str) -> str:
+        """Fetch a web page and return its text content (truncated)."""
+        import ipaddress as _ip
+        import re as _re
+        import socket as _sock
+        import urllib.parse as _up
+        host = _up.urlparse(url).hostname or ""
+        if _up.urlparse(url).scheme not in ("http", "https"):
+            return json.dumps({"error": "only http/https"}, ensure_ascii=False)
+        try:
+            for info in _sock.getaddrinfo(host, None):
+                addr = _ip.ip_address(info[4][0])
+                if addr.is_private or addr.is_loopback or addr.is_link_local:
+                    return json.dumps({"error": "blocked private address"}, ensure_ascii=False)
+        except Exception as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        try:
+            raw = urllib.request.urlopen(req, timeout=20).read(500000)
+        except Exception as exc:
+            return json.dumps({"error": str(exc)}, ensure_ascii=False)
+        text = raw.decode("utf-8", "ignore")
+        text = _re.sub(r"(?is)<(script|style).*?</\1>", " ", text)
+        text = _re.sub(r"<[^>]+>", " ", text)
+        text = _re.sub(r"\s+", " ", text).strip()
+        return json.dumps({"url": url, "text": text[:8000]}, ensure_ascii=False)
+
     @tool
     def terminate(summary: str, files_json: str = "[]") -> str:
         """Terminate the task with a summary and produced files list."""
@@ -261,7 +310,8 @@ def build_tools(session):
         return json.dumps(session.terminated, ensure_ascii=False)
 
     return [plan_create, plan_set, plan_get, plan_update_step, exec_command, read_file,
-            write_file, create_sandbox, close_sandbox, search_log, terminate]
+            write_file, create_sandbox, close_sandbox, search_log, web_search,
+            web_fetch, terminate]
 
 
 INTENT_PROMPT = """You are the intent judge for a sandboxed agent that CAN
@@ -271,7 +321,7 @@ cannot run code. Judge the user's intent before anything else.
 Reply with ONLY a JSON object:
 {"needs_plan": true/false, "intent": "one sentence",
  "direct_answer": "answer if needs_plan is false, else empty"}
-needs_plan is true when the user asks to run, execute, create, write,
+needs_plan is true when the user asks to search the web, fetch a URL, run, execute, create, write,
 test, compute with code, or anything requiring tools or multiple steps.
 Questions about the agent's own capabilities: needs_plan false, and the
 direct_answer must state it can execute commands and code in the sandbox,
