@@ -171,15 +171,24 @@ def build_tools(session):
         return json.dumps(session.sandbox.exec(wrapped, timeout),
                           ensure_ascii=False)
 
+    def scoped(path):
+        # File tools and exec share the session directory, so a file
+        # written here is visible to commands run there. Paths under
+        # shared/ stay shared across conversations.
+        if path.startswith(("sessions/", "shared/")):
+            return path
+        return "sessions/{}/{}".format(session.conversation_id, path)
+
     @tool
     def read_file(path: str) -> str:
-        """Read a file from the sandbox workspace."""
-        return json.dumps(session.sandbox.read_file(path), ensure_ascii=False)
+        """Read a file from the sandbox workspace (session directory)."""
+        return json.dumps(session.sandbox.read_file(scoped(path)),
+                          ensure_ascii=False)
 
     @tool
     def write_file(path: str, content: str) -> str:
-        """Write a file in the sandbox workspace."""
-        return json.dumps(session.sandbox.write_file(path, content),
+        """Write a file in the sandbox workspace (session directory)."""
+        return json.dumps(session.sandbox.write_file(scoped(path), content),
                           ensure_ascii=False)
 
     @tool
@@ -234,9 +243,8 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES):
             continue
         for call in tool_calls:
             name, args = call["name"], call.get("args", {})
-            attempts = session.tool_attempts.get(name, 0) + 1
-            session.tool_attempts[name] = attempts
-            if attempts > MAX_TOOL_ATTEMPTS and name != "terminate":
+            failures = session.tool_attempts.get(name, 0)
+            if failures >= MAX_TOOL_ATTEMPTS and name != "terminate":
                 full = json.dumps({"error": "tool {} attempted more than "
                                    "{} times; revise plan or terminate".format(
                                        name, MAX_TOOL_ATTEMPTS)})
@@ -246,6 +254,14 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES):
                 except Exception as exc:  # tool layer must report fully
                     full = json.dumps({"error": type(exc).__name__,
                                        "detail": str(exc)})
+            # Retry rule: at most 3 consecutive failures of the same
+            # tool; a success resets the count.
+            try:
+                parsed = json.loads(full)
+            except ValueError:
+                parsed = {}
+            failed = bool(parsed.get("error")) or parsed.get("exit_code") not in (0, None)
+            session.tool_attempts[name] = failures + 1 if failed else 0
             session.log("tool_result", {"tool": name, "args": args,
                                         "full_result": full})
             observation = full[:OBSERVATION_LIMIT]

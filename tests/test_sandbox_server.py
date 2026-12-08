@@ -23,8 +23,9 @@ def test_single_sandbox_limit(srv, monkeypatch):
                             "returncode": 0, "stdout": "", "stderr": ""})())
     sid = srv.create_sandbox()
     assert len(sid) == 12
-    with pytest.raises(RuntimeError, match="at most 1"):
-        srv.create_sandbox()
+    # second create adopts the shared sandbox instead of making another
+    assert srv.create_sandbox() == sid
+    assert len(srv.sandboxes) == 1
     srv.destroy_sandbox(sid)
     assert srv.sandboxes == {}
 

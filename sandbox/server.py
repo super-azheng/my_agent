@@ -75,7 +75,9 @@ def run_docker(args, timeout=60):
 
 def create_sandbox():
     if sandboxes:
-        raise RuntimeError("sandbox limit reached: at most 1 sandbox")
+        # Shared single sandbox: adopting the existing one keeps the
+        # at-most-one rule while surviving backend restarts.
+        return next(iter(sandboxes))
     sandbox_id = uuid.uuid4().hex[:12]
     ws = workspace_dir(sandbox_id)
     ws.mkdir(parents=True, exist_ok=True)
@@ -257,6 +259,13 @@ class Handler(BaseHTTPRequestHandler):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         os.chown(target, 1000, 1000)
+        # Session directories created here must be writable by the
+        # sandbox user (uid 1000) when commands run there.
+        base = workspace_dir(sandbox_id).resolve()
+        parent = target.parent
+        while parent != base and base in parent.parents:
+            os.chown(parent, 1000, 1000)
+            parent = parent.parent
         return self.send_json(200, {"ok": True, "path": body.get("path", "")})
 
     def read_file(self, sandbox_id, body):
@@ -272,10 +281,21 @@ class Handler(BaseHTTPRequestHandler):
         })
 
 
+def adopt_existing():
+    """Recover sandbox records from running containers after restart."""
+    result = run_docker(["ps", "--format", "{{.Names}}"], timeout=30)
+    for name in result.stdout.splitlines():
+        if name.startswith("my-agent-sandbox-"):
+            sandbox_id = name[len("my-agent-sandbox-"):]
+            if SANDBOX_ID_RE.match(sandbox_id):
+                sandboxes[sandbox_id] = {"created_at": time.time()}
+
+
 def main():
     if not TOKEN:
         raise SystemExit("SANDBOX_TOKEN environment variable is required")
     WORKSPACE_ROOT.mkdir(parents=True, exist_ok=True)
+    adopt_existing()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"sandbox backend listening on :{PORT}, image={IMAGE}", flush=True)
     server.serve_forever()

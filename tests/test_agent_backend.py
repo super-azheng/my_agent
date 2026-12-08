@@ -111,6 +111,13 @@ def test_log_search_grep(tmp_path, monkeypatch):
 
 def test_tool_attempt_limit_three(tmp_path, monkeypatch):
     session = make_session(tmp_path, monkeypatch)
+
+    class FailingSandbox(FakeSandbox):
+        def exec(self, command, timeout=60):
+            self.commands.append(command)
+            return {"exit_code": 1, "stdout": "", "stderr": "boom"}
+
+    session.sandbox = FailingSandbox()
     responses = [AIMessage(content="", tool_calls=[call(
         "exec_command", {"command": "fail"}, str(i))]) for i in range(4)]
     responses.append(AIMessage(content="", tool_calls=[call(
@@ -142,3 +149,12 @@ def test_sandbox_file_tools_and_close(tmp_path, monkeypatch):
     tools["create_sandbox"].invoke({})
     tools["close_sandbox"].invoke({})
     assert session.sandbox.closed is True
+
+
+def test_file_tools_scoped_to_session_dir(tmp_path, monkeypatch):
+    session = make_session(tmp_path, monkeypatch)
+    tools = {t.name: t for t in backend.build_tools(session)}
+    tools["write_file"].invoke({"path": "hello.py", "content": "print(1)"})
+    assert "sessions/c1/hello.py" in session.sandbox.files
+    tools["write_file"].invoke({"path": "shared/x.txt", "content": "s"})
+    assert "shared/x.txt" in session.sandbox.files

@@ -37,8 +37,8 @@ def test_sandbox_auth_and_lifecycle():
     assert status == 201
     sid = created["sandbox_id"]
     try:
-        status, _ = call(SANDBOX_URL, "POST", "/sandboxes", token, {})
-        assert status == 409  # at most one
+        status, again = call(SANDBOX_URL, "POST", "/sandboxes", token, {})
+        assert again["sandbox_id"] == sid  # shared, at most one
         status, out = call(SANDBOX_URL, "POST",
                            "/sandboxes/{}/exec".format(sid), token,
                            {"command": "python3 -c 'print(40+2)'"})
