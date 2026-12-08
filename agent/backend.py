@@ -29,7 +29,7 @@ MAX_CYCLES = 100
 OBSERVATION_LIMIT = 200
 MAX_TOOL_ATTEMPTS = 3
 
-SYSTEM_PROMPT = """You are a Plan + ReAct agent.
+SYSTEM_PROMPT = """You are a Plan + ReAct agent with a real sandbox: you CAN and MUST execute commands and code with exec_command when the task requires it, never claim you cannot run code.
 First judge whether the user's message needs a plan. Simple questions
 or chat that need no tools: answer directly and call terminate with
 your answer as the summary, without creating a plan. Tasks that need
@@ -264,12 +264,19 @@ def build_tools(session):
             write_file, create_sandbox, close_sandbox, search_log, terminate]
 
 
-INTENT_PROMPT = """Judge the user's intent before anything else.
+INTENT_PROMPT = """You are the intent judge for a sandboxed agent that CAN
+execute code and commands in its sandbox via tools (exec_command,
+read_file, write_file, create/close sandbox). Never claim the agent
+cannot run code. Judge the user's intent before anything else.
 Reply with ONLY a JSON object:
 {"needs_plan": true/false, "intent": "one sentence",
  "direct_answer": "answer if needs_plan is false, else empty"}
-needs_plan is true only when executing requires tools or multiple
-steps. Simple questions, chat, explanations: needs_plan false."""
+needs_plan is true when the user asks to run, execute, create, write,
+test, compute with code, or anything requiring tools or multiple steps.
+Questions about the agent's own capabilities: needs_plan false, and the
+direct_answer must state it can execute commands and code in the sandbox,
+read/write files, and run multi-step tasks with a plan. Simple
+questions, chat, explanations: needs_plan false."""
 
 
 def judge_intent(model, session, user_message):
