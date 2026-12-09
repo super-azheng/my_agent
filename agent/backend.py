@@ -56,8 +56,13 @@ with sequence number, content, status), or if the message continues
 or changes the latest existing plan, modify that latest plan instead.
 Then loop: think, call a tool, observe. Update plan step statuses as
 you go. A tool may fail at most 3 consecutive times; after each
-failure, adjust before retrying. If a step fails 3 times, revise the
-plan or terminate. When done, call terminate with a summary and the
+failure, adjust before retrying. Every tool observation reports
+consecutive_failures, failure_limit (3) and failures_remaining for
+that tool, so you always know how many attempts are left; a success
+resets the count to 0. Once failures_remaining reaches 0 the tool is
+LOCKED for the rest of this task: do NOT call it again in this task
+(retrying only wastes tokens), use other tools instead, or terminate
+explaining the blockage. When done, call terminate with a summary and the
 list of files produced. Tool results are returned to you IN FULL in
 the current round, so read them completely instead of re-probing.
 In later rounds each historical tool result is compressed to a
@@ -68,10 +73,23 @@ shown to the user as progress.
 Sandbox environment (already set up, do not waste calls probing it):
 Python 3.12 with pandas, numpy, matplotlib, openpyxl, requests,
 httpx, beautifulsoup4, pytest preinstalled; Node.js/npm and git
-available. exec_command runs in /workspace/sessions/<conversation_id>;
-files shared across conversations live in /workspace/shared (create it
-with mkdir -p /workspace/shared if missing; file tools accept paths
-starting with shared/). For pip installs use the Tsinghua mirror:
+available. Path rules (file tools and exec_command see the SAME
+filesystem; follow these exactly):
+- exec_command starts in /workspace/sessions/<conversation_id> (your
+  session directory). A relative path in a command resolves there.
+- write_file/read_file with a bare relative path like "script.py"
+  also resolves in the session directory, i.e. the same file exec
+  sees as ./script.py or /workspace/sessions/<conversation_id>/script.py.
+- Shared files (across conversations): write_file/read_file path
+  "shared/<name>" is the canonical form; "/workspace/shared/<name>"
+  is accepted and means exactly the same file. In exec_command that
+  file is /workspace/shared/<name> (create the directory first with
+  mkdir -p /workspace/shared if missing).
+- "/workspace/sessions/<conversation_id>/<name>" in file tools also
+  resolves to that real location. Never invent other absolute paths
+  (e.g. /tmp/... or /home/...) for file tools; they are not the
+  session/shared directories exec sees.
+For pip installs use the Tsinghua mirror:
 pip install -i https://pypi.tuna.tsinghua.edu.cn/simple <pkg>
 (it is also the configured default index). No CJK font is installed
 in the sandbox, so matplotlib charts must use English labels/titles
@@ -693,22 +711,44 @@ def build_tools(session):
                           ensure_ascii=False)
 
     def scoped(path):
-        # File tools and exec share the session directory, so a file
-        # written here is visible to commands run there. Paths under
-        # shared/ stay shared across conversations.
-        if path.startswith(("sessions/", "shared/")):
-            return path
-        return "sessions/{}/{}".format(session.conversation_id, path)
+        # File tools and exec share one filesystem rooted at the
+        # container's /workspace. Canonical forms:
+        #   "name.py"              -> sessions/<id>/name.py (exec cwd)
+        #   "shared/name.py"       -> shared/name.py
+        #   "/workspace/shared/name.py" and
+        #   "/workspace/sessions/<id>/name.py" resolve to the same
+        #   real locations exec sees (absolute prefix stripped, NOT
+        #   re-rooted under the session dir). Other absolute paths
+        #   are rejected instead of being silently rewritten.
+        p = (path or "").strip()
+        if p.startswith("/workspace/"):
+            p = p[len("/workspace/"):]
+        elif p.startswith("workspace/"):
+            p = p[len("workspace/"):]
+        elif p.startswith("/"):
+            raise ValueError(
+                "absolute path {!r} is outside /workspace; use a bare "
+                "relative path (session directory) or shared/<name> "
+                "for shared files".format(path))
+        if p.startswith("./"):
+            p = p[2:]
+        if p.startswith(("sessions/", "shared/")):
+            return p
+        return "sessions/{}/{}".format(session.conversation_id, p)
 
     @tool
     def read_file(path: str) -> str:
-        """Read a file from the sandbox workspace (session directory)."""
+        """Read a file. Bare relative path = session directory (exec
+        cwd); shared/<name> = shared directory (/workspace/shared in
+        exec); /workspace/... absolute forms resolve to the same."""
         return json.dumps(session.sandbox.read_file(scoped(path)),
                           ensure_ascii=False)
 
     @tool
     def write_file(path: str, content: str) -> str:
-        """Write a file in the sandbox workspace (session directory)."""
+        """Write a file. Bare relative path = session directory (exec
+        cwd); shared/<name> = shared directory (/workspace/shared in
+        exec); /workspace/... absolute forms resolve to the same."""
         return json.dumps(session.sandbox.write_file(scoped(path), content),
                           ensure_ascii=False)
 
@@ -1086,10 +1126,19 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
         for call in tool_calls:
             name, args = call["name"], call.get("args", {})
             failures = session.tool_attempts.get(name, 0)
-            if failures >= MAX_TOOL_ATTEMPTS and name != "terminate":
-                full = json.dumps({"error": "tool {} attempted more than "
-                                   "{} times; revise plan or terminate".format(
-                                       name, MAX_TOOL_ATTEMPTS)})
+            locked = failures >= MAX_TOOL_ATTEMPTS and name != "terminate"
+            if locked:
+                full = json.dumps({
+                    "error": "tool {} is LOCKED for the rest of this "
+                             "task after {} consecutive failures "
+                             "(attempted more than {} times). Do NOT "
+                             "call {} again in this task; use other "
+                             "tools, or terminate explaining the "
+                             "blockage. 该工具在本任务内已锁定，"
+                             "不要再调用，改用其他工具或 terminate "
+                             "说明。".format(name, MAX_TOOL_ATTEMPTS,
+                                            MAX_TOOL_ATTEMPTS, name)},
+                    ensure_ascii=False)
             else:
                 try:
                     full = tools_by_name[name].invoke(args)
@@ -1097,13 +1146,33 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
                     full = json.dumps({"error": type(exc).__name__,
                                        "detail": str(exc)})
             # Retry rule: at most 3 consecutive failures of the same
-            # tool; a success resets the count.
+            # tool; a success resets the count. The observation always
+            # reports the count so the model knows attempts remaining;
+            # a locked tool is not executed and its count stays at the
+            # limit (retrying it only wastes tokens).
             try:
                 parsed = json.loads(full)
             except ValueError:
                 parsed = {}
+            if not isinstance(parsed, dict):
+                parsed = {"result": parsed}
             failed = bool(parsed.get("error")) or parsed.get("exit_code") not in (0, None)
-            session.tool_attempts[name] = failures + 1 if failed else 0
+            if locked:
+                count = failures
+            else:
+                count = failures + 1 if failed else 0
+            session.tool_attempts[name] = count
+            parsed["consecutive_failures"] = count
+            parsed["failure_limit"] = MAX_TOOL_ATTEMPTS
+            parsed["failures_remaining"] = max(
+                0, MAX_TOOL_ATTEMPTS - count)
+            if failed and count >= MAX_TOOL_ATTEMPTS and not locked:
+                parsed["note"] = (
+                    "tool {} has reached the consecutive-failure limit "
+                    "and is now LOCKED for the rest of this task; do "
+                    "not call it again, use other tools or terminate "
+                    "explaining the blockage.".format(name))
+            full = json.dumps(parsed, ensure_ascii=False)
             index = session.record_tool_result(name, args, full)
             if emit:
                 emit("tool", tool=name, args=args, ok=not failed,

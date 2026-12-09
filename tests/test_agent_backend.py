@@ -129,8 +129,11 @@ def test_tool_attempt_limit_three(tmp_path, monkeypatch):
     result = backend.run_agent(FakeModel(responses=responses), session, "t")
     assert result["status"] == "terminated"
     assert len(session.sandbox.commands) == 3  # 4th blocked
-    assert "attempted more than 3" in session.log_path.read_text(
-        encoding="utf-8")
+    log = session.log_path.read_text(encoding="utf-8")
+    assert "attempted more than 3" in log
+    assert "LOCKED for the rest of this task" in log
+    assert "不要再调用" in log
+    assert '"failures_remaining": 0' in log.replace('\\"', '"')
 
 
 def test_max_cycles_summary(tmp_path, monkeypatch):
@@ -163,6 +166,55 @@ def test_file_tools_scoped_to_session_dir(tmp_path, monkeypatch):
     assert "sessions/c1/hello.py" in session.sandbox.files
     tools["write_file"].invoke({"path": "shared/x.txt", "content": "s"})
     assert "shared/x.txt" in session.sandbox.files
+    # Absolute /workspace/... resolves to the same real location exec
+    # sees, not re-rooted under the session directory.
+    tools["write_file"].invoke(
+        {"path": "/workspace/shared/y.txt", "content": "s"})
+    assert "shared/y.txt" in session.sandbox.files
+    assert "sessions/c1//workspace/shared/y.txt" not in session.sandbox.files
+    tools["write_file"].invoke(
+        {"path": "/workspace/sessions/c1/z.txt", "content": "s"})
+    assert "sessions/c1/z.txt" in session.sandbox.files
+    # Other absolute paths are rejected, not silently rewritten.
+    try:
+        tools["write_file"].invoke({"path": "/tmp/x.txt", "content": "s"})
+        raise AssertionError("expected ValueError")
+    except ValueError:
+        pass
+    assert "shared/<name>" in backend.SYSTEM_PROMPT
+    assert "/workspace/shared" in backend.SYSTEM_PROMPT
+    assert "failures_remaining" in backend.SYSTEM_PROMPT
+    assert "LOCKED for the rest of this task" in backend.SYSTEM_PROMPT
+
+
+def test_failure_counts_reported_and_reset(tmp_path, monkeypatch):
+    session = make_session(tmp_path, monkeypatch)
+
+    class FlakySandbox(FakeSandbox):
+        def __init__(self):
+            super().__init__()
+            self.results = [1, 1, 0, 1]
+
+        def exec(self, command, timeout=60):
+            self.commands.append(command)
+            return {"exit_code": self.results.pop(0),
+                    "stdout": "", "stderr": "boom"}
+
+    session.sandbox = FlakySandbox()
+    responses = [AIMessage(content='{"needs_plan": true, "intent": "t"}')]
+    responses += [AIMessage(content="", tool_calls=[call(
+        "exec_command", {"command": "x"}, str(i))]) for i in range(4)]
+    responses.append(AIMessage(content="", tool_calls=[call(
+        "terminate", {"summary": "done"}, "9")]))
+    backend.run_agent(FakeModel(responses=responses), session, "t")
+    log = session.log_path.read_text(encoding="utf-8").replace('\\"', '"')
+    for fragment in ('"consecutive_failures": 1',
+                     '"consecutive_failures": 2',
+                     '"consecutive_failures": 0',
+                     '"failure_limit": 3',
+                     '"failures_remaining": 2',
+                     '"failures_remaining": 1'):
+        assert fragment in log, fragment
 
 
 def test_multiple_plans_and_latest_update(tmp_path, monkeypatch):
