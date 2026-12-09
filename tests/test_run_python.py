@@ -232,7 +232,11 @@ def test_system_prompt_describes_persistent_kernel():
     assert 'SHARED="/workspace/shared"' in prompt
     assert "SESSION_DIR" in prompt
     assert 'open("shared/x") fails' in prompt
-    assert "Never re-read a file you just wrote" in prompt
+    assert "WRITTEN FILE IS CORRECT BY DEFAULT" in prompt
+    assert "by ANY means" in prompt
+    assert "ONLY trigger to look back" in prompt
+    assert "not even one word" in prompt
+    assert "never re-run a succeeded script" in prompt
     assert "ONE program that" in prompt
     assert "produces ALL artifacts in a single run" in prompt
 

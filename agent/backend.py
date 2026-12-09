@@ -135,12 +135,19 @@ files. The injected read_file/write_file FUNCTIONS instead follow
 the file-tool rules above ("shared/<name>" canonical, bare name =
 session dir) -- do not confuse the two: open("shared/x") fails,
 read_file("shared/x") works, open(f"{SHARED}/x") works.
-Never re-read a file you just wrote: its content IS exactly what
-you wrote, so do not read_file it back or print its line ranges to
-confirm. To modify it, edit directly from what you wrote; if an
-earlier round's large content was indexed, retrieve the needed
-line range with search_log index=N start_line/end_line instead of
-reading the file back.
+WRITTEN FILE IS CORRECT BY DEFAULT (strict): a file you just wrote
+contains exactly what you wrote and is assumed correct. NEVER
+re-read, re-check or re-print it by ANY means -- read_file,
+open()/Path.read_text() in run_python, exec_command cat/sed/head/
+tail/grep, printing line ranges, cat-ing a report you just
+generated: all forbidden, no exceptions for "just confirming".
+Do not rewrite/re-save it either. The ONLY trigger to look back
+at a written file is a concrete failure signal afterwards: an
+execution error/traceback, a non-zero exit_code, or a declared
+artifact/check failing. Only then inspect just the part the
+error points to (search_log index=N line range for indexed large
+content) and fix that part. If it ran successfully and checks
+pass, the file is done: move on or terminate, never loop back.
 The last expression's value comes back as result (REPL-style);
 print() output comes back as stdout. On error you get the traceback
 and the kernel plus its variables survive: fix ONLY the failing
@@ -166,11 +173,16 @@ pass termination_criteria stating the delivery standard up front:
 the exact artifact list plus how each is verified (e.g. script runs
 with exit_code 0, both PNGs exist in shared, report covers trend and
 anomaly months). The moment every criterion is met, call terminate
-and deliver immediately. Once criteria are met, do NOT keep
-polishing: no rewording the report, no retuning parameters or
-anomaly thresholds, no chart-aesthetic tweaks, no extra analysis
-beyond what the user asked for. Continue working only while a
-criterion is unmet or a step actually failed.
+and deliver immediately -- you judge when to stop, and meeting the
+criteria IS that moment. Once criteria are met, do NOT keep
+polishing, strictly: no rewording the report (not even one word
+or one character), no fixing phrasing/wording you merely dislike,
+no retuning parameters or anomaly thresholds, no chart-aesthetic
+tweaks, no extra analysis beyond what the user asked for, and
+never re-run a succeeded script just to apply such a tweak.
+Wording that is merely imperfect is acceptable and final. Continue
+working only while a criterion is unmet, a step actually failed,
+or execution produced a concrete error.
 Plan step acceptance (mandatory for steps producing files): each
 step in steps_json may declare "artifacts": [paths] (outputs that
 step must produce, same path rules as file tools, e.g.
@@ -1257,8 +1269,10 @@ def build_tools(session):
         """Read a file. Bare relative path = session directory (exec
         cwd); shared/<name> = shared directory (/workspace/shared in
         exec); /workspace/... absolute forms resolve to the same.
-        Never use this to re-read a file you just wrote in this task:
-        its content is exactly what you wrote."""
+        Never use this to re-read a file you just wrote in this task
+        by any means: it is correct by default, exactly what you
+        wrote. Only look back after a concrete execution error or
+        failed check, and only at the part the error points to."""
         return json.dumps(session.sandbox.read_file(scoped(path)),
                           ensure_ascii=False)
 
@@ -1324,8 +1338,10 @@ def build_tools(session):
         pd.read_csv(f"{SHARED}/x.csv"); a relative "shared/x.csv"
         in open()/read_csv() will FAIL. Only the injected
         read_file/write_file functions accept "shared/<name>".
-        Never re-read a file you just wrote; its content is what
-        you wrote. Returns stdout, result
+        Never re-read/print/cat a file you just wrote by ANY means
+        (open(), read_text(), line ranges): it is correct by
+        default. Only inspect it after a concrete execution error
+        or failed check. Returns stdout, result
         (repr of the last expression, REPL-style), error (traceback
         or null; the kernel and its variables survive errors),
         timed_out, state_reset and inner_tool_calls. On error, fix
