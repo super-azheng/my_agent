@@ -136,7 +136,14 @@ class Kernel:
                 "exec_command": exec_command, "search_log": search_log}
 
     def reset_state(self):
-        self.globals = {"__name__": "__main__", "__builtins__": __builtins__}
+        self.globals = {"__name__": "__main__", "__builtins__": __builtins__,
+                        # Path constants for model code: kernel cwd is the
+                        # session dir, so a bare relative path never reaches
+                        # shared files. Use SHARED + "/<name>" (or
+                        # f"{SHARED}/<name>") for shared outputs/inputs.
+                        "SHARED": "/workspace/shared",
+                        "SESSION_DIR": "/workspace/sessions/"
+                                       + str(self.session_id)}
         self.globals.update(self._tool_functions())
 
     # --- execution ----------------------------------------------------

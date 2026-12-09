@@ -124,6 +124,23 @@ code, each returning the same dict as the tool observation:
   search_log(keyword="", index=0, start_line=0, end_line=0)
 Example: results = [web_search(q) for q in queries]; then process
 and write_file("shared/report.md", text) in the same snippet.
+Kernel path rules: the kernel cwd is your SESSION directory, so in
+plain Python code (open(), pd.read_csv(), plt.savefig()) a relative
+path like "shared/x.csv" does NOT reach the shared directory and
+will fail. The kernel predefines SHARED="/workspace/shared" and
+SESSION_DIR="/workspace/sessions/<conversation_id>": read/write
+shared files in code as f"{SHARED}/x.csv" (or the literal
+/workspace/shared/x.csv); relative paths are only for session-dir
+files. The injected read_file/write_file FUNCTIONS instead follow
+the file-tool rules above ("shared/<name>" canonical, bare name =
+session dir) -- do not confuse the two: open("shared/x") fails,
+read_file("shared/x") works, open(f"{SHARED}/x") works.
+Never re-read a file you just wrote: its content IS exactly what
+you wrote, so do not read_file it back or print its line ranges to
+confirm. To modify it, edit directly from what you wrote; if an
+earlier round's large content was indexed, retrieve the needed
+line range with search_log index=N start_line/end_line instead of
+reading the file back.
 The last expression's value comes back as result (REPL-style);
 print() output comes back as stdout. On error you get the traceback
 and the kernel plus its variables survive: fix ONLY the failing
@@ -131,13 +148,18 @@ part in the next snippet, never rewrite everything or re-run data
 generation that already succeeded. run_python(reset=true) clears
 all variables when you truly want a clean state. Independent
 top-level operations in one round should be parallel tool_calls.
-Even when the task asks for a script file, build and test
-incrementally in run_python first, then write the final script file
-at the end; do NOT start with run_code writing a huge complete
-script (one syntax error then costs many repair rounds). Keep
-run_code only for running an already-complete standalone script,
-and write_file/exec_command tool_calls for non-Python files, shell
-inspection or installs. plan_create/plan_update_step/terminate are
+Even when the task asks for a script file, prefer ONE program that
+produces ALL artifacts in a single run for deliverable-style tasks
+(data + charts + report etc.): write the complete script once
+(run_code, or write_file + one run), run it, and deliver when it
+succeeds -- do NOT split generation across multiple programs or
+rounds and then shuttle data back and forth between them to align
+outputs (that re-reading/reconciling is where rounds explode).
+Only for exploratory/uncertain tasks (unknown data shape, debugging,
+iterative analysis) build incrementally in the run_python kernel
+first, then write the final script file at the end. If the single
+script errors, fix only the failing part and re-run the same
+script; do not fall back to generating artifacts piecemeal. plan_create/plan_update_step/terminate are
 NOT kernel functions; call them as top-level tool_calls only.
 Termination criteria (mandatory): when you call plan_create, also
 pass termination_criteria stating the delivery standard up front:
@@ -1234,7 +1256,9 @@ def build_tools(session):
     def read_file(path: str) -> str:
         """Read a file. Bare relative path = session directory (exec
         cwd); shared/<name> = shared directory (/workspace/shared in
-        exec); /workspace/... absolute forms resolve to the same."""
+        exec); /workspace/... absolute forms resolve to the same.
+        Never use this to re-read a file you just wrote in this task:
+        its content is exactly what you wrote."""
         return json.dumps(session.sandbox.read_file(scoped(path)),
                           ensure_ascii=False)
 
@@ -1294,7 +1318,14 @@ def build_tools(session):
           write_file(path, content), exec_command(command, timeout=60),
           search_log(keyword="", index=0, start_line=0, end_line=0)
         Compose them with loops/conditions/data flow in ONE snippet
-        instead of one tool_call per round. Returns stdout, result
+        instead of one tool_call per round. Kernel cwd is the
+        SESSION directory: in plain Python code use the predefined
+        SHARED (="/workspace/shared") / SESSION_DIR constants, e.g.
+        pd.read_csv(f"{SHARED}/x.csv"); a relative "shared/x.csv"
+        in open()/read_csv() will FAIL. Only the injected
+        read_file/write_file functions accept "shared/<name>".
+        Never re-read a file you just wrote; its content is what
+        you wrote. Returns stdout, result
         (repr of the last expression, REPL-style), error (traceback
         or null; the kernel and its variables survive errors),
         timed_out, state_reset and inner_tool_calls. On error, fix

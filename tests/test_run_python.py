@@ -228,3 +228,29 @@ def test_system_prompt_describes_persistent_kernel():
     assert "web_search(query)" in prompt
     assert "write_file(path, content)" in prompt
     assert "fix ONLY the failing" in prompt
+    # Kernel path rules + no re-reading just-written files.
+    assert 'SHARED="/workspace/shared"' in prompt
+    assert "SESSION_DIR" in prompt
+    assert 'open("shared/x") fails' in prompt
+    assert "Never re-read a file you just wrote" in prompt
+    assert "ONE program that" in prompt
+    assert "produces ALL artifacts in a single run" in prompt
+
+
+def test_kernel_shared_and_session_dir_constants():
+    kernel = KernelProcess()
+    try:
+        out = kernel.exec("SHARED")
+        assert out["result"] == "'/workspace/shared'"
+        out = kernel.exec("SESSION_DIR")
+        assert out["result"] == "'/workspace/sessions/test-session'"
+        # Constants survive reset (variables cleared, paths stay).
+        kernel.exec("x = 1")
+        kernel.send({"type": "reset"})
+        assert kernel.recv()["type"] == "reset_done"
+        out = kernel.exec("SHARED")
+        assert out["result"] == "'/workspace/shared'"
+        out = kernel.exec("x")
+        assert "NameError" in out["error"]
+    finally:
+        kernel.close()
