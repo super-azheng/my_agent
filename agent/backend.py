@@ -293,6 +293,11 @@ class TaskEvents:
         self.path.touch(exist_ok=True)  # pollable before first event
         self._lock = threading.Lock()
         self.started_at = time.time()
+        # Stop semantics (user-confirmed): the flag is only checked at
+        # generation boundaries, so the in-flight model generation
+        # always finishes whole; no partial text/tool_calls exist.
+        self._stop = threading.Event()
+        self.finished = False
         self.seq = 0
         if self.path.exists():
             self.seq = sum(1 for _ in self.path.open(encoding="utf-8"))
@@ -307,6 +312,21 @@ class TaskEvents:
                 fh.write(json.dumps(event, ensure_ascii=False) + "\n")
                 fh.flush()
             return event
+
+    def request_stop(self):
+        self._stop.set()
+
+    def stop_requested(self):
+        return self._stop.is_set()
+
+    def write_state(self, state):
+        """Persist the resume snapshot next to the event log."""
+        state = dict(state, task_id=self.task_id, saved_at=time.time())
+        tmp = self.dir / "state.json.tmp"
+        tmp.write_text(json.dumps(state, ensure_ascii=False),
+                       encoding="utf-8")
+        tmp.replace(self.dir / "state.json")
+        return state
 
 
 def read_task_events(task_id, after=0):
@@ -330,8 +350,9 @@ def read_task_events(task_id, after=0):
             started_at = event.get("started_at", event.get("ts"))
         if event.get("usage"):
             usage = event["usage"]
-        if event.get("type") in ("terminate", "error"):
-            status = "done" if event["type"] == "terminate" else "error"
+        if event.get("type") in ("terminate", "error", "stopped"):
+            status = {"terminate": "done", "error": "error",
+                      "stopped": "stopped"}[event["type"]]
             finished_at = event.get("finished_at", event.get("ts"))
             duration_ms = event.get("duration_ms")
             result = event.get("result") or {}
@@ -791,9 +812,24 @@ def direct_answer(model, session, user_message, images=None, emit=None,
     return _chunk_text(reply)
 
 
+def serialize_messages(messages):
+    """LangChain messages -> JSON-safe dicts for the resume snapshot."""
+    out = []
+    for msg in messages:
+        entry = {"type": type(msg).__name__, "content": msg.content}
+        tool_calls = getattr(msg, "tool_calls", None)
+        if tool_calls:
+            entry["tool_calls"] = tool_calls
+        tool_call_id = getattr(msg, "tool_call_id", None)
+        if tool_call_id:
+            entry["tool_call_id"] = tool_call_id
+        out.append(entry)
+    return out
+
+
 def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
               images=None, emit=None, usage_tracker=None, started_at=None,
-              history=None):
+              history=None, control=None):
     """Explicit Plan + ReAct loop. Returns a result dict for the UI.
 
     When emit is given (async task), every step also emits events:
@@ -804,23 +840,61 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
     usage_tracker = usage_tracker if usage_tracker is not None else UsageTracker()
     started_at = started_at if started_at is not None else time.time()
 
-    def finish(result):
+    def finish(result, event_type="terminate"):
         finished_at = time.time()
         result.update({
             "started_at": started_at, "finished_at": finished_at,
             "duration_ms": int(round((finished_at - started_at) * 1000)),
             "usage": usage_tracker.snapshot()})
         if emit:
-            emit("terminate", result=result, usage=result["usage"],
+            emit(event_type, result=result, usage=result["usage"],
                  started_at=started_at, finished_at=finished_at,
                  duration_ms=result["duration_ms"])
         return result
+
+    def stop_pending():
+        return control is not None and control.stop_requested()
+
+    def finish_stopped(stage, verdict, generated_text="", messages=None,
+                       pending_tool_calls=None, progress=None, cycles=0):
+        """Boundary stop: snapshot state for a later resume, emit stopped.
+
+        Called only after a generation completed whole (or before the
+        next one starts), so generated_text is never partial and any
+        tool_calls are complete but deliberately not executed.
+        """
+        touched = session.touched_plans()
+        result = {"status": "stopped", "stage": stage, "cycles": cycles,
+                  "progress": progress or [],
+                  "plan": touched[-1] if touched else None,
+                  "plans": touched,
+                  "intent": verdict["intent"],
+                  "needs_plan": verdict["needs_plan"],
+                  "summary": generated_text, "files": [],
+                  "pending_tool_calls": pending_tool_calls or []}
+        if control is not None:
+            control.write_state({
+                "version": 1, "stage": stage,
+                "conversation_id": session.conversation_id,
+                "user_message": user_message, "history": history,
+                "verdict": verdict,
+                "messages": serialize_messages(messages or []),
+                "pending_tool_calls": pending_tool_calls or [],
+                "plan": result["plan"], "plans": touched,
+                "progress": progress or [],
+                "generated_text": generated_text, "cycles": cycles,
+                "usage": usage_tracker.snapshot(),
+                "started_at": started_at})
+        return finish(result, event_type="stopped")
 
     verdict = judge_intent(model, session, user_message, images, emit=emit,
                            usage_tracker=usage_tracker, history=history)
     if emit:
         emit("intent", intent=verdict["intent"],
              needs_plan=verdict["needs_plan"])
+    if stop_pending():
+        # Intent generation finished whole; stop before answering/loop.
+        return finish_stopped("intent", verdict)
     if not verdict["needs_plan"]:
         session.log("user", user_message)
         answer = verdict["direct_answer"]
@@ -832,6 +906,10 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
                                    images, emit=emit,
                                    usage_tracker=usage_tracker,
                                    history=history)
+        if stop_pending():
+            # Direct-answer generation completed whole; keep full text.
+            return finish_stopped("answer", verdict,
+                                  generated_text=answer)
         # No plan was made for this message: never attach the
         # conversation's latest (old) plan to a direct answer.
         result = {"status": "terminated", "cycles": 0, "progress": [],
@@ -851,6 +929,10 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
     progress = []
 
     for cycle in range(1, max_cycles + 1):
+        if stop_pending():
+            # Previous tool round finished; stop before next generation.
+            return finish_stopped("react", verdict, messages=messages,
+                                  progress=progress, cycles=cycle - 1)
         response = stream_model(bound, messages, emit=emit, stage="react",
                                 usage_tracker=usage_tracker)
         messages.append(response)
@@ -862,6 +944,14 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
             if emit:
                 emit("progress", cycle=cycle, text=response.content)
         tool_calls = getattr(response, "tool_calls", []) or []
+        if stop_pending():
+            # Generation completed whole; do not execute its tool
+            # calls, snapshot them as pending for resume.
+            return finish_stopped(
+                "react", verdict,
+                generated_text=_chunk_text(response),
+                messages=messages, pending_tool_calls=tool_calls,
+                progress=progress, cycles=cycle)
         if not tool_calls:
             # No tool call and no termination: nudge once via observation.
             messages.append(HumanMessage(
