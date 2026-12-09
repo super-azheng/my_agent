@@ -42,6 +42,12 @@ OBSERVATION_LIMIT = 200  # digest length for historical tool results
 # output cannot blow the context window; beyond it the observation is
 # truncated with a note and the full text stays retrievable by index.
 OBSERVATION_FULL_LIMIT = 20000
+# Large tool-call arguments (script/content bodies) in history are
+# replaced by an index reference in later rounds, like tool results:
+# the canonical messages keep the full text, only the copy sent to
+# the model is digested. Full text: search_log index=N.
+LARGE_ARG_LIMIT = 2000
+LARGE_ARG_KEYS = ("content", "code", "command")
 MAX_TOOL_ATTEMPTS = 3
 # Conversation history sent by the client is capped (not compressed):
 # only the most recent messages, each truncated, oldest dropped first.
@@ -69,7 +75,12 @@ the current round, so read them completely instead of re-probing.
 In later rounds each historical tool result is compressed to a
 200-character digest tagged [tool call #N name]; if you need the
 full text again, call search_log with index=N to retrieve it exactly
-(keyword search also remains available). Text you output normally is
+(keyword search also remains available). Likewise, a large
+content/code argument you sent in an earlier round (over 2000 chars)
+appears in later rounds only as an index reference with size, line
+count and head/tail; retrieve the full text or a line range with
+search_log index=N (optionally start_line/end_line) instead of
+rewriting it from memory. Text you output normally is
 shown to the user as progress.
 Sandbox environment (already set up, do not waste calls probing it):
 Python 3.12 with pandas, numpy, matplotlib, openpyxl, requests,
@@ -106,7 +117,7 @@ functions injected into the kernel, callable directly from your
 code, each returning the same dict as the tool observation:
   web_search(query), web_fetch(url), read_file(path),
   write_file(path, content), exec_command(command, timeout=60),
-  search_log(keyword="", index=0)
+  search_log(keyword="", index=0, start_line=0, end_line=0)
 Example: results = [web_search(q) for q in queries]; then process
 and write_file("shared/report.md", text) in the same snippet.
 The last expression's value comes back as result (REPL-style);
@@ -124,9 +135,16 @@ run_code only for running an already-complete standalone script,
 and write_file/exec_command tool_calls for non-Python files, shell
 inspection or installs. plan_create/plan_update_step/terminate are
 NOT kernel functions; call them as top-level tool_calls only.
-Deliver when the requested artifacts exist and are verified once;
-do not keep polishing analysis quality, anomaly thresholds or chart
-aesthetics beyond what the user asked for.
+Termination criteria (mandatory): when you call plan_create, also
+pass termination_criteria stating the delivery standard up front:
+the exact artifact list plus how each is verified (e.g. script runs
+with exit_code 0, both PNGs exist in shared, report covers trend and
+anomaly months). The moment every criterion is met, call terminate
+and deliver immediately. Once criteria are met, do NOT keep
+polishing: no rewording the report, no retuning parameters or
+anomaly thresholds, no chart-aesthetic tweaks, no extra analysis
+beyond what the user asked for. Continue working only while a
+criterion is unmet or a step actually failed.
 Cost guardrail for web access: if web_search or web_fetch fails, do
 NOT detour into the sandbox with exec_command curling various APIs to
 verify the same thing more than twice. If search is unavailable,
@@ -628,6 +646,7 @@ class AgentSession:
         # keeps increasing across tasks of the same conversation,
         # derived from the persisted log so restarts continue it.
         self._tool_index = self._last_tool_index()
+        self.tool_index_by_call_id = {}
 
     def emit(self, event_type, **fields):
         if self.event_sink:
@@ -649,9 +668,10 @@ class AgentSession:
         self.log("plans", data)
         return data
 
-    def create_plan(self, steps):
+    def create_plan(self, steps, termination_criteria=""):
         data = self.read_plans()
-        plan = {"plan_id": len(data["plans"]) + 1, "steps": steps}
+        plan = {"plan_id": len(data["plans"]) + 1, "steps": steps,
+                "termination_criteria": termination_criteria or ""}
         data["plans"].append(plan)
         self.write_plans(data)
         if plan["plan_id"] not in self.plans_touched:
@@ -713,7 +733,8 @@ class AgentSession:
                                  "args": args, "full_result": full})
         return index
 
-    def search_log(self, keyword="", index=None):
+    def search_log(self, keyword="", index=None,
+                   start_line=0, end_line=0):
         if index:
             if self.log_path.exists():
                 for line in self.log_path.read_text(
@@ -725,8 +746,25 @@ class AgentSession:
                     payload = entry.get("payload", {})
                     if (entry.get("kind") == "tool_result" and
                             payload.get("tool_call_index") == index):
+                        args = payload.get("args") or {}
+                        if start_line or end_line:
+                            body = ""
+                            for key in LARGE_ARG_KEYS:
+                                if isinstance(args.get(key), str):
+                                    body = args[key]
+                                    break
+                            lines = body.splitlines()
+                            lo = max(1, int(start_line or 1))
+                            hi = min(len(lines),
+                                     int(end_line or len(lines)))
+                            return {"index": index,
+                                    "tool": payload.get("tool"),
+                                    "start_line": lo, "end_line": hi,
+                                    "total_lines": len(lines),
+                                    "text": "\n".join(
+                                        lines[lo - 1:hi])}
                         return {"index": index, "tool": payload.get("tool"),
-                                "args": payload.get("args"),
+                                "args": args,
                                 "full_result": payload.get("full_result")}
             return {"index": index,
                     "error": "no tool call with index {}".format(index)}
@@ -811,18 +849,24 @@ KERNEL_TOOL_NAMES = ("web_search", "web_fetch", "read_file",
 def build_tools(session):
     registry = {}  # name -> tool, filled at the end; run_python uses it
     @tool
-    def plan_create(steps_json: str) -> str:
+    def plan_create(steps_json: str,
+                    termination_criteria: str = "") -> str:
         """Create a new plan for this message. steps_json: JSON list of
         {"seq": int, "content": str, "status": "todo|doing|done|failed"}.
-        Returns the plan with its plan_id."""
-        return json.dumps(session.create_plan(json.loads(steps_json)),
-                          ensure_ascii=False)
+        termination_criteria (required): the delivery standard decided
+        up front, artifact list plus verification for each. Once met,
+        terminate immediately without polishing. Returns the plan."""
+        return json.dumps(session.create_plan(
+            json.loads(steps_json), termination_criteria),
+            ensure_ascii=False)
 
     @tool
-    def plan_set(steps_json: str) -> str:
+    def plan_set(steps_json: str,
+                 termination_criteria: str = "") -> str:
         """Alias of plan_create: create a new plan."""
-        return json.dumps(session.create_plan(json.loads(steps_json)),
-                          ensure_ascii=False)
+        return json.dumps(session.create_plan(
+            json.loads(steps_json), termination_criteria),
+            ensure_ascii=False)
 
     @tool
     def plan_get() -> str:
@@ -933,7 +977,7 @@ def build_tools(session):
         dict as the tool observation):
           web_search(query), web_fetch(url), read_file(path),
           write_file(path, content), exec_command(command, timeout=60),
-          search_log(keyword="", index=0)
+          search_log(keyword="", index=0, start_line=0, end_line=0)
         Compose them with loops/conditions/data flow in ONE snippet
         instead of one tool_call per round. Returns stdout, result
         (repr of the last expression, REPL-style), error (traceback
@@ -989,16 +1033,20 @@ def build_tools(session):
         return json.dumps(session.sandbox.close(), ensure_ascii=False)
 
     @tool
-    def search_log(keyword: str = "", index: int = 0) -> str:
-        """Retrieve full tool results from the conversation log.
+    def search_log(keyword: str = "", index: int = 0,
+                   start_line: int = 0, end_line: int = 0) -> str:
+        """Retrieve full tool results / large arguments from the log.
 
-        Historical tool results in context are compressed to a
-        200-char digest tagged [tool call #N name]. Pass index=N to
-        get that call's complete original result. Or pass keyword to
-        grep the log (full results and context originals).
+        Historical tool results are compressed to a 200-char digest
+        and large content/code arguments to an index reference, both
+        tagged [tool call #N name]. Pass index=N to get that call's
+        complete original args and result; add start_line/end_line
+        to get only that line range of its large content/code body
+        (e.g. when editing a script). Or pass keyword to grep.
         """
-        return json.dumps(session.search_log(keyword, index or None),
-                          ensure_ascii=False)
+        return json.dumps(session.search_log(
+            keyword, index or None, start_line, end_line),
+            ensure_ascii=False)
 
 
     @tool
@@ -1199,20 +1247,69 @@ def digest_observation(msg):
                        additional_kwargs=extra)
 
 
-def context_messages(messages, fresh_tool_call_ids):
+def _large_arg_reference(name, key, value, args, index):
+    lines = value.count("\n") + 1
+    where = args.get("path") or args.get("filename") or ""
+    ref = ("[large {} indexed: tool call #{} {} {} chars, {} lines{}; "
+           "head: {!r} tail: {!r}; full text: search_log index={} "
+           "(add start_line/end_line for a line range)]").format(
+               key, index, name, len(value), lines,
+               " path=" + str(where) if where else "",
+               value[:120], value[-120:], index)
+    return ref
+
+
+def digest_large_args(msg, fresh_tool_call_ids, index_by_call_id):
+    """Historical AIMessage: large content/code/command arguments
+    become index references; everything else is untouched.
+
+    The most recent round's calls (fresh ids) stay complete, exactly
+    like fresh tool results. Pairing is preserved: tool_call ids,
+    names and other args are unchanged, only the large string value
+    is replaced in the copy sent to the model.
+    """
+    tool_calls = getattr(msg, "tool_calls", None) or []
+    if not tool_calls:
+        return msg
+    changed = False
+    new_calls = []
+    for call in tool_calls:
+        args = dict(call.get("args") or {})
+        if call.get("id") not in fresh_tool_call_ids:
+            index = (index_by_call_id or {}).get(call.get("id"))
+            for key in LARGE_ARG_KEYS:
+                value = args.get(key)
+                if isinstance(value, str) and len(value) > LARGE_ARG_LIMIT:
+                    args[key] = _large_arg_reference(
+                        call.get("name", "tool"), key, value, args, index)
+                    changed = True
+        new_calls.append(dict(call, args=args))
+    if not changed:
+        return msg
+    return AIMessage(content=msg.content, tool_calls=new_calls,
+                     additional_kwargs=getattr(
+                         msg, "additional_kwargs", {}) or {})
+
+
+def context_messages(messages, fresh_tool_call_ids,
+                     index_by_call_id=None):
     """Messages for the next generation.
 
-    Tool results from the most recent round stay complete; every
-    older tool result is compressed to its 200-char digest. The
-    canonical messages list keeps full text (for snapshots), only
-    the copy sent to the model is compressed. Tool call/result
-    pairing is preserved: only ToolMessage content text changes.
+    Tool results and large tool-call arguments from the most recent
+    round stay complete; older tool results compress to a 200-char
+    digest and older large content/code arguments to an index
+    reference. The canonical messages list keeps full text (for
+    snapshots), only the copy sent to the model is compressed.
+    Tool call/result pairing is preserved.
     """
     out = []
     for msg in messages:
         if (isinstance(msg, ToolMessage) and
                 msg.tool_call_id not in fresh_tool_call_ids):
             out.append(digest_observation(msg))
+        elif isinstance(msg, AIMessage):
+            out.append(digest_large_args(
+                msg, fresh_tool_call_ids, index_by_call_id))
         else:
             out.append(msg)
     return out
@@ -1326,7 +1423,8 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
             return finish_stopped("react", verdict, messages=messages,
                                   progress=progress, cycles=cycle - 1)
         response = stream_model(
-            bound, context_messages(messages, fresh_tool_call_ids),
+            bound, context_messages(messages, fresh_tool_call_ids,
+                                    session.tool_index_by_call_id),
             emit=emit, stage="react",
                                 usage_tracker=usage_tracker)
         messages.append(response)
@@ -1363,6 +1461,7 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
                 additional_kwargs={"tool_call_index": index,
                                    "tool_name": name}))
             fresh_tool_call_ids.add(call["id"])
+            session.tool_index_by_call_id[call["id"]] = index
         if session.terminated:
             touched = session.touched_plans()
             result = {"status": "terminated", "cycles": cycle,
