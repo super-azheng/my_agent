@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """HTTP wrapper for the agent backend (async tasks + event polling).
 
-POST /chat {conversation_id, message, images?, model:{endpoint,model,api_key}}
+POST /chat {conversation_id, message, history?, images?,
+  model:{endpoint,model,api_key}}  history = prior completed turns
+  [{role:"user"|"assistant", content}] for conversation context.
   -> 202 {task_id, status:"running"} immediately; the agent runs in a
   background thread and appends events (intent/token/plan/progress/
   tool/usage/terminate/error, token = per-delta, usage = real
@@ -42,7 +44,8 @@ def run_task(events, body):
                                sandbox)
         run_agent(model, session, body.get("message", ""),
                   images=body.get("images") or None, emit=events.emit,
-                  usage_tracker=tracker, started_at=events.started_at)
+                  usage_tracker=tracker, started_at=events.started_at,
+                  history=body.get("history"))
     except Exception as exc:
         finished_at = time.time()
         events.emit("error", error=type(exc).__name__,

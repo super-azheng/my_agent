@@ -21,7 +21,8 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (AIMessage, HumanMessage,
+                                     SystemMessage, ToolMessage)
 from langchain_core.tools import tool
 
 SANDBOX_URL = os.environ.get("SANDBOX_URL", "http://127.0.0.1:8765")
@@ -30,6 +31,10 @@ LOG_ROOT = Path(os.environ.get("AGENT_LOG_ROOT", "/var/lib/my-agent/logs"))
 MAX_CYCLES = 100
 OBSERVATION_LIMIT = 200
 MAX_TOOL_ATTEMPTS = 3
+# Conversation history sent by the client is capped (not compressed):
+# only the most recent messages, each truncated, oldest dropped first.
+HISTORY_MAX_MESSAGES = 20
+HISTORY_MAX_CHARS = 4000
 
 SYSTEM_PROMPT = """You are a Plan + ReAct agent with a real sandbox: you CAN and MUST execute commands and code with exec_command when the task requires it, never claim you cannot run code.
 First judge whether the user's message needs a plan. Simple questions
@@ -482,12 +487,15 @@ Reply with ONLY a JSON object:
 needs_plan is true when the user asks to search the web, fetch a URL, run, execute, create, write,
 test, compute with code, or anything requiring tools or multiple steps.
 Questions about the agent's own capabilities: needs_plan false.
-Simple questions, chat, explanations: needs_plan false."""
+Simple questions, chat, explanations: needs_plan false.
+Prior conversation turns may precede the current message; judge the
+current message in that context (follow-ups refer to earlier turns)."""
 
 ANSWER_PROMPT = """You are a sandboxed agent that CAN execute commands
 and code in its sandbox, read/write files, search the web, and run
 multi-step tasks with a plan; never claim you cannot run code. This
-message needs no tools: answer it directly and helpfully."""
+message needs no tools: answer it directly and helpfully, using the
+prior conversation turns above as context for follow-up questions."""
 
 
 def _multimodal(text, images):
@@ -499,18 +507,45 @@ def _multimodal(text, images):
     return parts
 
 
+def history_messages(history):
+    """Client-sent prior turns -> LangChain messages, capped.
+
+    history: [{role: "user"|"assistant", content: str}] for completed
+    messages before the current one. Invalid entries are skipped; only
+    the last HISTORY_MAX_MESSAGES survive, each truncated to
+    HISTORY_MAX_CHARS. This is a safety cap, not context compression.
+    """
+    if not isinstance(history, list):
+        return []
+    messages = []
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        role, content = entry.get("role"), entry.get("content")
+        if role not in ("user", "assistant") or not isinstance(content, str):
+            continue
+        content = content[:HISTORY_MAX_CHARS]
+        if not content.strip():
+            continue
+        cls = HumanMessage if role == "user" else AIMessage
+        messages.append(cls(content=content))
+    return messages[-HISTORY_MAX_MESSAGES:]
+
+
 def judge_intent(model, session, user_message, images=None, emit=None,
-                 usage_tracker=None):
+                 usage_tracker=None, history=None):
     """First step for every message: intent + whether a plan is needed.
 
     Streamed like every model call; its JSON deltas are token events
     with stage="intent" (clients do not render them as the reply).
     """
     try:
-        reply = stream_model(model, [SystemMessage(content=INTENT_PROMPT),
-                              HumanMessage(content=_multimodal(user_message, images))],
-                             emit=emit, stage="intent",
-                             usage_tracker=usage_tracker)
+        reply = stream_model(
+            model,
+            [SystemMessage(content=INTENT_PROMPT)]
+            + history_messages(history)
+            + [HumanMessage(content=_multimodal(user_message, images))],
+            emit=emit, stage="intent", usage_tracker=usage_tracker)
         text = _chunk_text(reply)
         start, end = text.find("{"), text.rfind("}")
         verdict = json.loads(text[start:end + 1])
@@ -525,17 +560,20 @@ def judge_intent(model, session, user_message, images=None, emit=None,
 
 
 def direct_answer(model, session, user_message, images=None, emit=None,
-                  usage_tracker=None):
+                  usage_tracker=None, history=None):
     """No-plan reply, streamed token by token (stage="answer")."""
-    reply = stream_model(model, [SystemMessage(content=ANSWER_PROMPT),
-                          HumanMessage(content=_multimodal(user_message, images))],
-                         emit=emit, stage="answer",
-                         usage_tracker=usage_tracker)
+    reply = stream_model(
+        model,
+        [SystemMessage(content=ANSWER_PROMPT)]
+        + history_messages(history)
+        + [HumanMessage(content=_multimodal(user_message, images))],
+        emit=emit, stage="answer", usage_tracker=usage_tracker)
     return _chunk_text(reply)
 
 
 def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
-              images=None, emit=None, usage_tracker=None, started_at=None):
+              images=None, emit=None, usage_tracker=None, started_at=None,
+              history=None):
     """Explicit Plan + ReAct loop. Returns a result dict for the UI.
 
     When emit is given (async task), every step also emits events:
@@ -559,7 +597,7 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
         return result
 
     verdict = judge_intent(model, session, user_message, images, emit=emit,
-                           usage_tracker=usage_tracker)
+                           usage_tracker=usage_tracker, history=history)
     if emit:
         emit("intent", intent=verdict["intent"],
              needs_plan=verdict["needs_plan"])
@@ -572,19 +610,23 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
         else:
             answer = direct_answer(model, session, user_message,
                                    images, emit=emit,
-                                   usage_tracker=usage_tracker)
+                                   usage_tracker=usage_tracker,
+                                   history=history)
+        # No plan was made for this message: never attach the
+        # conversation's latest (old) plan to a direct answer.
         result = {"status": "terminated", "cycles": 0, "progress": [],
-                  "plan": session.latest_plan(), "plans": [],
+                  "plan": None, "plans": [],
                   "intent": verdict["intent"], "needs_plan": False,
                   "summary": answer, "files": []}
         return finish(result)
     tools = build_tools(session)
     tools_by_name = {t.name: t for t in tools}
     bound = model.bind_tools(tools)
-    messages = [SystemMessage(content=SYSTEM_PROMPT),
-                HumanMessage(content=_multimodal(
+    messages = ([SystemMessage(content=SYSTEM_PROMPT)]
+                + history_messages(history)
+                + [HumanMessage(content=_multimodal(
                     "Intent: {}\n\n{}".format(verdict["intent"], user_message),
-                    images))]
+                    images))])
     session.log("user", user_message)
     progress = []
 
@@ -635,16 +677,20 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
             messages.append(ToolMessage(content=observation,
                                         tool_call_id=call["id"]))
         if session.terminated:
+            touched = session.touched_plans()
             result = {"status": "terminated", "cycles": cycle,
-                      "progress": progress, "plan": session.latest_plan(),
-                      "plans": session.touched_plans(),
+                      "progress": progress,
+                      "plan": touched[-1] if touched else None,
+                      "plans": touched,
                       "intent": verdict["intent"], "needs_plan": True,
                       **session.terminated}
             return finish(result)
 
+    touched = session.touched_plans()
     result = {"status": "max_cycles", "cycles": max_cycles,
-              "progress": progress, "plan": session.latest_plan(),
-              "plans": session.touched_plans(),
+              "progress": progress,
+              "plan": touched[-1] if touched else None,
+              "plans": touched,
               "intent": verdict["intent"], "needs_plan": True,
               "summary": "Reached {} cycles. Plan state shows what is done, "
                          "not done, and still to do.".format(max_cycles),
