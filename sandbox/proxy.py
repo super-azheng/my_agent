@@ -23,6 +23,7 @@ WHITELIST_SUFFIXES = [
     # pip / PyPI
     "pypi.org",
     "files.pythonhosted.org",
+    "pypi.tuna.tsinghua.edu.cn",  # Tsinghua PyPI mirror (default index)
     # git
     "github.com",
     "githubusercontent.com",

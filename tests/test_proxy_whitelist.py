@@ -9,6 +9,7 @@ def test_npm_allowed():
 def test_pip_allowed():
     assert proxy.allowed("pypi.org")
     assert proxy.allowed("files.pythonhosted.org")
+    assert proxy.allowed("pypi.tuna.tsinghua.edu.cn")
 
 
 def test_git_allowed():

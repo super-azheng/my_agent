@@ -80,7 +80,7 @@ def test_full_react_flow_terminate_summary_files(tmp_path, monkeypatch):
     assert "sessions/c1" in session.sandbox.commands[0]
 
 
-def test_observation_truncated_full_result_logged(tmp_path, monkeypatch):
+def test_observation_full_current_round_logged(tmp_path, monkeypatch):
     session = make_session(tmp_path, monkeypatch)
     seen = {}
 
@@ -100,7 +100,7 @@ def test_observation_truncated_full_result_logged(tmp_path, monkeypatch):
             "summary": "ok"}, "2")]),
     ])
     backend.run_agent(model, session, "task")
-    assert seen["obs_len"] <= 200
+    assert seen["obs_len"] > 500  # full result in current round
     assert "y" * 500 in session.log_path.read_text(encoding="utf-8")
 
 

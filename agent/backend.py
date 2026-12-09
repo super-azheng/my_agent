@@ -5,8 +5,12 @@ Intent (user-confirmed, see agent/README.md):
 - First produce an overall Plan, then loop plan/execute/observe.
 - Max 100 ReAct cycles; at the limit, summarize done/not-done/next.
 - Tools: sandbox tools, Plan CRUD, termination tool.
-- Tool results fed back to the model are truncated to 200 chars;
-  full results and all context originals go to searchable log files.
+- Tool results return to the agent in full in the current round
+  (safety cap OBSERVATION_FULL_LIMIT); in later rounds they are
+  compressed to a 200-char digest tagged with a stable per-
+  conversation tool_call_index, and the full text can be retrieved
+  any time via search_log(index=N). Full results also go to the
+  searchable log file.
 - Plan is a JSON file, at most one per conversation, shown live in UI.
 - Model text for humans uses the normal text channel, not a tool.
 
@@ -32,7 +36,11 @@ SANDBOX_URL = os.environ.get("SANDBOX_URL", "http://127.0.0.1:8765")
 SANDBOX_TOKEN = os.environ.get("SANDBOX_TOKEN", "")
 LOG_ROOT = Path(os.environ.get("AGENT_LOG_ROOT", "/var/lib/my-agent/logs"))
 MAX_CYCLES = 100
-OBSERVATION_LIMIT = 200
+OBSERVATION_LIMIT = 200  # digest length for historical tool results
+# Safety cap for a full tool result in the current round, so one huge
+# output cannot blow the context window; beyond it the observation is
+# truncated with a note and the full text stays retrievable by index.
+OBSERVATION_FULL_LIMIT = 20000
 MAX_TOOL_ATTEMPTS = 3
 # Conversation history sent by the client is capped (not compressed):
 # only the most recent messages, each truncated, oldest dropped first.
@@ -50,10 +58,26 @@ Then loop: think, call a tool, observe. Update plan step statuses as
 you go. A tool may fail at most 3 consecutive times; after each
 failure, adjust before retrying. If a step fails 3 times, revise the
 plan or terminate. When done, call terminate with a summary and the
-list of files produced. Tool observations are truncated to 200
-characters; full results are in the log files and can be retrieved
-with the log search tool. Text you output normally is shown to the
-user as progress.
+list of files produced. Tool results are returned to you IN FULL in
+the current round, so read them completely instead of re-probing.
+In later rounds each historical tool result is compressed to a
+200-character digest tagged [tool call #N name]; if you need the
+full text again, call search_log with index=N to retrieve it exactly
+(keyword search also remains available). Text you output normally is
+shown to the user as progress.
+Sandbox environment (already set up, do not waste calls probing it):
+Python 3.12 with pandas, numpy, matplotlib, openpyxl, requests,
+httpx, beautifulsoup4, pytest preinstalled; Node.js/npm and git
+available. exec_command runs in /workspace/sessions/<conversation_id>;
+files shared across conversations live in /workspace/shared (create it
+with mkdir -p /workspace/shared if missing; file tools accept paths
+starting with shared/). For pip installs use the Tsinghua mirror:
+pip install -i https://pypi.tuna.tsinghua.edu.cn/simple <pkg>
+(it is also the configured default index). No CJK font is installed
+in the sandbox, so matplotlib charts must use English labels/titles
+(Chinese text in Markdown reports is fine); do not spend calls
+downloading fonts. Prefer writing one complete script and running it
+over exploratory ls/cat rounds.
 Cost guardrail for web access: if web_search or web_fetch fails, do
 NOT detour into the sandbox with exec_command curling various APIs to
 verify the same thing more than twice. If search is unavailable,
@@ -518,6 +542,10 @@ class AgentSession:
         self.terminated = None
         self.tool_attempts = {}
         self.event_sink = None  # callable(type, **fields), set per task
+        # Stable per-conversation tool-call index: starts at 1 and
+        # keeps increasing across tasks of the same conversation,
+        # derived from the persisted log so restarts continue it.
+        self._tool_index = self._last_tool_index()
 
     def emit(self, event_type, **fields):
         if self.event_sink:
@@ -580,7 +608,46 @@ class AgentSession:
     def read_plan(self):
         return self.latest_plan()
 
-    def search_log(self, keyword):
+    def _last_tool_index(self):
+        last = 0
+        if self.log_path.exists():
+            for line in self.log_path.read_text(
+                    encoding="utf-8").splitlines():
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if entry.get("kind") == "tool_result":
+                    last = max(last, int(
+                        entry.get("payload", {}).get(
+                            "tool_call_index") or 0))
+        return last
+
+    def record_tool_result(self, name, args, full):
+        """Persist a full tool result; return its stable index."""
+        self._tool_index += 1
+        index = self._tool_index
+        self.log("tool_result", {"tool_call_index": index, "tool": name,
+                                 "args": args, "full_result": full})
+        return index
+
+    def search_log(self, keyword="", index=None):
+        if index:
+            if self.log_path.exists():
+                for line in self.log_path.read_text(
+                        encoding="utf-8").splitlines():
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    payload = entry.get("payload", {})
+                    if (entry.get("kind") == "tool_result" and
+                            payload.get("tool_call_index") == index):
+                        return {"index": index, "tool": payload.get("tool"),
+                                "args": payload.get("args"),
+                                "full_result": payload.get("full_result")}
+            return {"index": index,
+                    "error": "no tool call with index {}".format(index)}
         hits = []
         if self.log_path.exists():
             for line in self.log_path.read_text(encoding="utf-8").splitlines():
@@ -656,9 +723,16 @@ def build_tools(session):
         return json.dumps(session.sandbox.close(), ensure_ascii=False)
 
     @tool
-    def search_log(keyword: str) -> str:
-        """Search full tool results and context originals in the log file."""
-        return json.dumps(session.search_log(keyword), ensure_ascii=False)
+    def search_log(keyword: str = "", index: int = 0) -> str:
+        """Retrieve full tool results from the conversation log.
+
+        Historical tool results in context are compressed to a
+        200-char digest tagged [tool call #N name]. Pass index=N to
+        get that call's complete original result. Or pass keyword to
+        grep the log (full results and context originals).
+        """
+        return json.dumps(session.search_log(keyword, index or None),
+                          ensure_ascii=False)
 
 
     @tool
@@ -823,7 +897,55 @@ def serialize_messages(messages):
         tool_call_id = getattr(msg, "tool_call_id", None)
         if tool_call_id:
             entry["tool_call_id"] = tool_call_id
+        extra = getattr(msg, "additional_kwargs", None)
+        if extra:
+            entry["additional_kwargs"] = extra
         out.append(entry)
+    return out
+
+
+def full_observation(full, index):
+    """Current-round observation: complete, capped only for safety."""
+    if len(full) <= OBSERVATION_FULL_LIMIT:
+        return full
+    return (full[:OBSERVATION_FULL_LIMIT] +
+            "\n...[truncated at {} chars for context safety; full "
+            "result: search_log index={}]".format(
+                OBSERVATION_FULL_LIMIT, index))
+
+
+def digest_observation(msg):
+    """Historical tool result -> 200-char digest tagged with index."""
+    extra = getattr(msg, "additional_kwargs", {}) or {}
+    index = extra.get("tool_call_index")
+    name = extra.get("tool_name", "tool")
+    content = msg.content if isinstance(msg.content, str) else str(msg.content)
+    if index is None:
+        return msg
+    digest = "[tool call #{} {}] {}".format(
+        index, name, content[:OBSERVATION_LIMIT])
+    if len(content) > OBSERVATION_LIMIT:
+        digest += ("... (full result: search_log index={})".format(index))
+    return ToolMessage(content=digest, tool_call_id=msg.tool_call_id,
+                       additional_kwargs=extra)
+
+
+def context_messages(messages, fresh_tool_call_ids):
+    """Messages for the next generation.
+
+    Tool results from the most recent round stay complete; every
+    older tool result is compressed to its 200-char digest. The
+    canonical messages list keeps full text (for snapshots), only
+    the copy sent to the model is compressed. Tool call/result
+    pairing is preserved: only ToolMessage content text changes.
+    """
+    out = []
+    for msg in messages:
+        if (isinstance(msg, ToolMessage) and
+                msg.tool_call_id not in fresh_tool_call_ids):
+            out.append(digest_observation(msg))
+        else:
+            out.append(msg)
     return out
 
 
@@ -927,13 +1049,16 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
                     images))])
     session.log("user", user_message)
     progress = []
+    fresh_tool_call_ids = set()
 
     for cycle in range(1, max_cycles + 1):
         if stop_pending():
             # Previous tool round finished; stop before next generation.
             return finish_stopped("react", verdict, messages=messages,
                                   progress=progress, cycles=cycle - 1)
-        response = stream_model(bound, messages, emit=emit, stage="react",
+        response = stream_model(
+            bound, context_messages(messages, fresh_tool_call_ids),
+            emit=emit, stage="react",
                                 usage_tracker=usage_tracker)
         messages.append(response)
         session.log("assistant", {
@@ -957,6 +1082,7 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
             messages.append(HumanMessage(
                 content="Continue with a tool call, or call terminate."))
             continue
+        fresh_tool_call_ids = set()
         for call in tool_calls:
             name, args = call["name"], call.get("args", {})
             failures = session.tool_attempts.get(name, 0)
@@ -978,14 +1104,18 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
                 parsed = {}
             failed = bool(parsed.get("error")) or parsed.get("exit_code") not in (0, None)
             session.tool_attempts[name] = failures + 1 if failed else 0
-            session.log("tool_result", {"tool": name, "args": args,
-                                        "full_result": full})
+            index = session.record_tool_result(name, args, full)
             if emit:
                 emit("tool", tool=name, args=args, ok=not failed,
+                     tool_call_index=index,
                      observation=full[:OBSERVATION_LIMIT])
-            observation = full[:OBSERVATION_LIMIT]
-            messages.append(ToolMessage(content=observation,
-                                        tool_call_id=call["id"]))
+            # Current round: the agent sees the complete result.
+            messages.append(ToolMessage(
+                content=full_observation(full, index),
+                tool_call_id=call["id"],
+                additional_kwargs={"tool_call_index": index,
+                                   "tool_name": name}))
+            fresh_tool_call_ids.add(call["id"])
         if session.terminated:
             touched = session.touched_plans()
             result = {"status": "terminated", "cycles": cycle,

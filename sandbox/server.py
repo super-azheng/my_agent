@@ -100,6 +100,7 @@ def create_sandbox():
         "-e", "HOME=/workspace/.home",
         "-e", "npm_config_cache=/workspace/.cache/npm",
         "-e", "PIP_CACHE_DIR=/workspace/.cache/pip",
+        "-e", "PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple",
         "--cpus", CPUS,
         "--memory", MEMORY,
         "--memory-swap", MEMORY,
