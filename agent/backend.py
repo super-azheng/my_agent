@@ -21,6 +21,7 @@ import html as _html
 import json
 import os
 import re
+import shlex
 import threading
 import time
 import urllib.parse
@@ -96,6 +97,16 @@ in the sandbox, so matplotlib charts must use English labels/titles
 (Chinese text in Markdown reports is fine); do not spend calls
 downloading fonts. Prefer writing one complete script and running it
 over exploratory ls/cat rounds.
+Code-as-Action (primary way to do multi-step work): use run_code
+with ONE complete Python script that does the whole job in a single
+call (generate data, aggregate, chart, write report files, print a
+short verification summary). Write the complete script first, then
+run it; do NOT write a little, run, patch, re-run in many small
+rounds unless run_code reports an error you must fix. Independent
+operations in one round should be parallel tool_calls in the same
+generation, not one call per round. Keep write_file/exec_command
+for non-Python files, shell inspection, installs, or interactive
+steps run_code cannot express.
 Cost guardrail for web access: if web_search or web_fetch fails, do
 NOT detour into the sandbox with exec_command curling various APIs to
 verify the same thing more than twice. If search is unavailable,
@@ -753,6 +764,41 @@ def build_tools(session):
                           ensure_ascii=False)
 
     @tool
+    def run_code(code: str, filename: str = "run_code.py",
+                 timeout: int = 180) -> str:
+        """Code-as-Action: write a complete Python script and run it
+        in ONE call, returning exit_code/stdout/stderr/script_path.
+
+        Prefer this for multi-step work: put data generation,
+        aggregation, charting and report writing in a single complete
+        script instead of write_file + exec_command rounds. filename
+        follows the file-tool path rules: bare name = session
+        directory, shared/<name> = shared directory. The script runs
+        with the session directory as cwd, so relative output paths
+        land there; use /workspace/shared/... inside the script for
+        shared outputs (mkdir -p first).
+        """
+        target = scoped(filename or "run_code.py")
+        written = session.sandbox.write_file(target, code)
+        if isinstance(written, dict) and written.get("error"):
+            return json.dumps(
+                {"error": written["error"],
+                 "detail": written.get("detail", ""),
+                 "script_path": target}, ensure_ascii=False)
+        workdir = "sessions/{}".format(session.conversation_id)
+        script_abs = "/workspace/" + target
+        command = ("mkdir -p /workspace/{wd} /workspace/shared && "
+                   "cd /workspace/{wd} && python3 {script}").format(
+                       wd=workdir, script=shlex.quote(script_abs))
+        result = session.sandbox.exec(command, timeout)
+        if not isinstance(result, dict):
+            result = {"result": result}
+        result = dict(result)
+        result.setdefault("exit_code", 0 if not result.get("error") else 1)
+        result["script_path"] = target
+        return json.dumps(result, ensure_ascii=False)
+
+    @tool
     def create_sandbox() -> str:
         """Create the sandbox (shared across conversations, max one)."""
         return json.dumps(session.sandbox.ensure_sandbox(), ensure_ascii=False)
@@ -823,14 +869,14 @@ def build_tools(session):
                               "files": json.loads(files_json)}
         return json.dumps(session.terminated, ensure_ascii=False)
 
-    return [plan_create, plan_set, plan_get, plan_update_step, exec_command, read_file,
-            write_file, create_sandbox, close_sandbox, search_log, web_search,
-            web_fetch, terminate]
+    return [plan_create, plan_set, plan_get, plan_update_step, run_code,
+            exec_command, read_file, write_file, create_sandbox,
+            close_sandbox, search_log, web_search, web_fetch, terminate]
 
 
 INTENT_PROMPT = """You are the intent judge for a sandboxed agent that CAN
-execute code and commands in its sandbox via tools (exec_command,
-read_file, write_file, create/close sandbox). Never claim the agent
+execute code and commands in its sandbox via tools (run_code,
+exec_command, read_file, write_file, create/close sandbox). Never claim the agent
 cannot run code. Judge the user's intent before anything else.
 Reply with ONLY a JSON object:
 {"needs_plan": true/false, "intent": "one sentence"}
