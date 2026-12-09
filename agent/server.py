@@ -4,7 +4,8 @@
 POST /chat {conversation_id, message, images?, model:{endpoint,model,api_key}}
   -> 202 {task_id, status:"running"} immediately; the agent runs in a
   background thread and appends events (intent/token/plan/progress/
-  tool/terminate/error, token = per-delta) to the task's events.jsonl.
+  tool/usage/terminate/error, token = per-delta, usage = real
+  cumulative token usage, start/terminate/error carry timing) to events.jsonl.
 GET /tasks/{id}/events?after=N -> {task_id, status, last_seq, events}
   incremental by seq; resume after disconnect by passing last seq.
 GET /health, GET /conversations/{id}/plan
@@ -15,13 +16,14 @@ import json
 import os
 import secrets
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 from langchain_openai import ChatOpenAI
 
 from backend import (AgentSession, SandboxClient, TaskEvents,
-                     read_task_events, run_agent)
+                     UsageTracker, read_task_events, run_agent)
 
 TOKEN = os.environ.get("AGENT_TOKEN", "")
 PORT = int(os.environ.get("AGENT_PORT", "8767"))
@@ -30,17 +32,25 @@ sandbox = SandboxClient()  # shared across conversations, max one
 
 def run_task(events, body):
     cfg = body["model"]
+    tracker = UsageTracker()
+    events.emit("start", started_at=events.started_at)
     try:
         model = ChatOpenAI(base_url=cfg["endpoint"], model=cfg["model"],
                            api_key=cfg["api_key"], temperature=0,
-                           streaming=True)
+                           streaming=True, stream_usage=True)
         session = AgentSession(body.get("conversation_id", "default"),
                                sandbox)
         run_agent(model, session, body.get("message", ""),
-                  images=body.get("images") or None, emit=events.emit)
+                  images=body.get("images") or None, emit=events.emit,
+                  usage_tracker=tracker, started_at=events.started_at)
     except Exception as exc:
+        finished_at = time.time()
         events.emit("error", error=type(exc).__name__,
-                    detail=str(exc)[:500])
+                    detail=str(exc)[:500], usage=tracker.snapshot(),
+                    started_at=events.started_at,
+                    finished_at=finished_at,
+                    duration_ms=int(round(
+                        (finished_at - events.started_at) * 1000)))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -95,7 +105,8 @@ class Handler(BaseHTTPRequestHandler):
         threading.Thread(target=run_task, args=(events, body),
                          daemon=True).start()
         return self.send_json(202, {"task_id": events.task_id,
-                                    "status": "running"})
+                                    "status": "running",
+                                    "started_at": events.started_at})
 
 
 def main():

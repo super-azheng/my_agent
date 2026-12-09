@@ -59,6 +59,9 @@ class FakeStreamModel:
             yield AIMessageChunk(content="", tool_call_chunks=[{
                 "name": None, "args": args[half:], "id": None,
                 "index": 0, "type": "tool_call_chunk"}])
+        if getattr(msg, "usage_metadata", None):
+            yield AIMessageChunk(content="",
+                                 usage_metadata=msg.usage_metadata)
 
     def invoke(self, messages):
         return self.responses.pop(0)
@@ -196,3 +199,60 @@ def test_post_chat_returns_immediately_then_events(tmp_path, monkeypatch):
         assert tokens == "慢回答"
     finally:
         httpd.shutdown()
+
+
+def usage(inp, out):
+    return {"input_tokens": inp, "output_tokens": out,
+            "total_tokens": inp + out}
+
+
+def test_usage_aggregation_and_duration_events(tmp_path, monkeypatch):
+    session = make(tmp_path, monkeypatch)
+    model = FakeStreamModel([
+        AIMessage(content='{"needs_plan": true, "intent": "task"}',
+                  usage_metadata=usage(100, 20)),
+        AIMessage(content="先计划", usage_metadata=usage(200, 30),
+                  tool_calls=[call("plan_create", {
+                      "steps_json": json.dumps(
+                          [{"seq": 1, "content": "run",
+                            "status": "doing"}])}, "1")]),
+        AIMessage(content="", usage_metadata=usage(300, 10),
+                  tool_calls=[call("terminate", {
+                      "summary": "完成", "files_json": "[]"}, "2")]),
+    ])
+    events = backend.TaskEvents()
+    result = backend.run_agent(model, session, "task", emit=events.emit,
+                               started_at=events.started_at)
+    # real usage summed across the 3 model calls, total = input+output
+    assert result["usage"] == {"input_tokens": 600, "output_tokens": 60,
+                               "total_tokens": 660, "calls": 3}
+    assert result["started_at"] == events.started_at
+    assert result["finished_at"] >= result["started_at"]
+    assert result["duration_ms"] >= 0
+
+    data = backend.read_task_events(events.task_id)
+    usage_events = [e for e in data["events"] if e["type"] == "usage"]
+    assert [e["usage"]["total_tokens"] for e in usage_events] == [120, 350, 660]
+    terminate = data["events"][-1]
+    assert terminate["type"] == "terminate"
+    assert terminate["usage"]["total_tokens"] == 660
+    assert terminate["duration_ms"] == result["duration_ms"]
+    # top-level fields for resume/polling clients
+    assert data["usage"]["total_tokens"] == 660
+    assert data["duration_ms"] == result["duration_ms"]
+    assert data["finished_at"] == result["finished_at"]
+
+
+def test_no_usage_returned_stays_none(tmp_path, monkeypatch):
+    session = make(tmp_path, monkeypatch)
+    model = FakeStreamModel([
+        AIMessage(content='{"needs_plan": false, "intent": "hi"}'),
+        AIMessage(content="你好"),
+    ])
+    events = backend.TaskEvents()
+    result = backend.run_agent(model, session, "hi", emit=events.emit)
+    assert result["usage"] is None  # never fabricated from token events
+    data = backend.read_task_events(events.task_id)
+    assert data["usage"] is None
+    assert not [e for e in data["events"] if e["type"] == "usage"]
+    assert data["duration_ms"] is not None

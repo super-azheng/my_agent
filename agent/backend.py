@@ -65,6 +65,7 @@ class TaskEvents:
         self.path = self.dir / "events.jsonl"
         self.path.touch(exist_ok=True)  # pollable before first event
         self._lock = threading.Lock()
+        self.started_at = time.time()
         self.seq = 0
         if self.path.exists():
             self.seq = sum(1 for _ in self.path.open(encoding="utf-8"))
@@ -89,6 +90,7 @@ def read_task_events(task_id, after=0):
     if not path.exists():
         return None
     events, status, last_seq = [], "running", 0
+    started_at = finished_at = duration_ms = usage = None
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
@@ -97,14 +99,23 @@ def read_task_events(task_id, after=0):
         except ValueError:
             continue  # tolerate a partially written last line
         last_seq = max(last_seq, event.get("seq", 0))
-        if event.get("type") == "terminate":
-            status = "done"
-        elif event.get("type") == "error":
-            status = "error"
+        if event.get("type") == "start":
+            started_at = event.get("started_at", event.get("ts"))
+        if event.get("usage"):
+            usage = event["usage"]
+        if event.get("type") in ("terminate", "error"):
+            status = "done" if event["type"] == "terminate" else "error"
+            finished_at = event.get("finished_at", event.get("ts"))
+            duration_ms = event.get("duration_ms")
+            result = event.get("result") or {}
+            started_at = started_at or event.get("started_at") or result.get("started_at")
+            usage = usage or result.get("usage")
         if event.get("seq", 0) > after:
             events.append(event)
     return {"task_id": task_id, "status": status,
-            "last_seq": last_seq, "events": events}
+            "last_seq": last_seq, "events": events,
+            "started_at": started_at, "finished_at": finished_at,
+            "duration_ms": duration_ms, "usage": usage}
 
 
 def _chunk_text(chunk):
@@ -120,7 +131,44 @@ def _chunk_text(chunk):
     return "".join(parts)
 
 
-def stream_model(model, messages, emit=None, stage="react"):
+class UsageTracker:
+    """Cumulative real token usage across a task's model calls.
+
+    Per call, usage_metadata may appear only on the final chunk
+    (OpenAI/DeepSeek include_usage) or cumulatively on every chunk;
+    taking the max per call handles both without double counting.
+    """
+
+    def __init__(self):
+        self.input_tokens = 0
+        self.output_tokens = 0
+        self.total_tokens = 0
+        self.calls = 0
+
+    def add_call(self, usage):
+        if not usage:
+            return None
+        inp = int(usage.get("input_tokens") or 0)
+        out = int(usage.get("output_tokens") or 0)
+        total = int(usage.get("total_tokens") or (inp + out))
+        if not (inp or out or total):
+            return None
+        self.input_tokens += inp
+        self.output_tokens += out
+        self.total_tokens += total
+        self.calls += 1
+        return self.snapshot()
+
+    def snapshot(self):
+        if not self.calls:
+            return None
+        return {"input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+                "total_tokens": self.total_tokens,
+                "calls": self.calls}
+
+
+def stream_model(model, messages, emit=None, stage="react", usage_tracker=None):
     """Stream one model call, emitting a token event per text delta.
 
     Chunks are aggregated with AIMessageChunk addition, which merges
@@ -128,6 +176,7 @@ def stream_model(model, messages, emit=None, stage="react"):
     exactly what a non-streaming invoke would return.
     """
     aggregated = None
+    call_usage = None
     try:
         chunks = model.stream(messages)
     except Exception:
@@ -136,7 +185,16 @@ def stream_model(model, messages, emit=None, stage="react"):
         delta = _chunk_text(chunk)
         if delta and emit:
             emit("token", stage=stage, delta=delta)
+        usage = getattr(chunk, "usage_metadata", None)
+        if usage and (call_usage is None or
+                      (usage.get("total_tokens") or 0) >=
+                      (call_usage.get("total_tokens") or 0)):
+            call_usage = usage
         aggregated = chunk if aggregated is None else aggregated + chunk
+    if usage_tracker is not None:
+        snapshot = usage_tracker.add_call(call_usage)
+        if snapshot and emit:
+            emit("usage", stage=stage, usage=snapshot)
     return aggregated
 
 
@@ -441,7 +499,8 @@ def _multimodal(text, images):
     return parts
 
 
-def judge_intent(model, session, user_message, images=None, emit=None):
+def judge_intent(model, session, user_message, images=None, emit=None,
+                 usage_tracker=None):
     """First step for every message: intent + whether a plan is needed.
 
     Streamed like every model call; its JSON deltas are token events
@@ -450,7 +509,8 @@ def judge_intent(model, session, user_message, images=None, emit=None):
     try:
         reply = stream_model(model, [SystemMessage(content=INTENT_PROMPT),
                               HumanMessage(content=_multimodal(user_message, images))],
-                             emit=emit, stage="intent")
+                             emit=emit, stage="intent",
+                             usage_tracker=usage_tracker)
         text = _chunk_text(reply)
         start, end = text.find("{"), text.rfind("}")
         verdict = json.loads(text[start:end + 1])
@@ -464,16 +524,18 @@ def judge_intent(model, session, user_message, images=None, emit=None):
     return verdict
 
 
-def direct_answer(model, session, user_message, images=None, emit=None):
+def direct_answer(model, session, user_message, images=None, emit=None,
+                  usage_tracker=None):
     """No-plan reply, streamed token by token (stage="answer")."""
     reply = stream_model(model, [SystemMessage(content=ANSWER_PROMPT),
                           HumanMessage(content=_multimodal(user_message, images))],
-                         emit=emit, stage="answer")
+                         emit=emit, stage="answer",
+                         usage_tracker=usage_tracker)
     return _chunk_text(reply)
 
 
 def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
-              images=None, emit=None):
+              images=None, emit=None, usage_tracker=None, started_at=None):
     """Explicit Plan + ReAct loop. Returns a result dict for the UI.
 
     When emit is given (async task), every step also emits events:
@@ -481,7 +543,23 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
     """
     if emit:
         session.event_sink = emit
-    verdict = judge_intent(model, session, user_message, images, emit=emit)
+    usage_tracker = usage_tracker if usage_tracker is not None else UsageTracker()
+    started_at = started_at if started_at is not None else time.time()
+
+    def finish(result):
+        finished_at = time.time()
+        result.update({
+            "started_at": started_at, "finished_at": finished_at,
+            "duration_ms": int(round((finished_at - started_at) * 1000)),
+            "usage": usage_tracker.snapshot()})
+        if emit:
+            emit("terminate", result=result, usage=result["usage"],
+                 started_at=started_at, finished_at=finished_at,
+                 duration_ms=result["duration_ms"])
+        return result
+
+    verdict = judge_intent(model, session, user_message, images, emit=emit,
+                           usage_tracker=usage_tracker)
     if emit:
         emit("intent", intent=verdict["intent"],
              needs_plan=verdict["needs_plan"])
@@ -493,14 +571,13 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
                 emit("token", stage="answer", delta=answer)
         else:
             answer = direct_answer(model, session, user_message,
-                                   images, emit=emit)
+                                   images, emit=emit,
+                                   usage_tracker=usage_tracker)
         result = {"status": "terminated", "cycles": 0, "progress": [],
                   "plan": session.latest_plan(), "plans": [],
                   "intent": verdict["intent"], "needs_plan": False,
                   "summary": answer, "files": []}
-        if emit:
-            emit("terminate", result=result)
-        return result
+        return finish(result)
     tools = build_tools(session)
     tools_by_name = {t.name: t for t in tools}
     bound = model.bind_tools(tools)
@@ -512,7 +589,8 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
     progress = []
 
     for cycle in range(1, max_cycles + 1):
-        response = stream_model(bound, messages, emit=emit, stage="react")
+        response = stream_model(bound, messages, emit=emit, stage="react",
+                                usage_tracker=usage_tracker)
         messages.append(response)
         session.log("assistant", {
             "content": response.content,
@@ -562,9 +640,7 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
                       "plans": session.touched_plans(),
                       "intent": verdict["intent"], "needs_plan": True,
                       **session.terminated}
-            if emit:
-                emit("terminate", result=result)
-            return result
+            return finish(result)
 
     result = {"status": "max_cycles", "cycles": max_cycles,
               "progress": progress, "plan": session.latest_plan(),
@@ -573,6 +649,4 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
               "summary": "Reached {} cycles. Plan state shows what is done, "
                          "not done, and still to do.".format(max_cycles),
               "files": []}
-    if emit:
-        emit("terminate", result=result)
-    return result
+    return finish(result)
