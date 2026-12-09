@@ -1,28 +1,52 @@
 #!/usr/bin/env python3
-"""HTTP wrapper for the agent backend.
+"""HTTP wrapper for the agent backend (async tasks + event polling).
 
-POST /chat {conversation_id, message, model: {endpoint, model, api_key}}
-The api_key is used for this request only; never stored or logged.
+POST /chat {conversation_id, message, images?, model:{endpoint,model,api_key}}
+  -> 202 {task_id, status:"running"} immediately; the agent runs in a
+  background thread and appends events (intent/token/plan/progress/
+  tool/terminate/error, token = per-delta) to the task's events.jsonl.
+GET /tasks/{id}/events?after=N -> {task_id, status, last_seq, events}
+  incremental by seq; resume after disconnect by passing last seq.
 GET /health, GET /conversations/{id}/plan
+The api_key is used for this task only; never stored or logged.
 Auth: Bearer token from AGENT_TOKEN env (same strong-token approach).
 """
 import json
 import os
 import secrets
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
 from langchain_openai import ChatOpenAI
 
-from backend import AgentSession, SandboxClient, run_agent
+from backend import (AgentSession, SandboxClient, TaskEvents,
+                     read_task_events, run_agent)
 
 TOKEN = os.environ.get("AGENT_TOKEN", "")
 PORT = int(os.environ.get("AGENT_PORT", "8767"))
 sandbox = SandboxClient()  # shared across conversations, max one
 
 
+def run_task(events, body):
+    cfg = body["model"]
+    try:
+        model = ChatOpenAI(base_url=cfg["endpoint"], model=cfg["model"],
+                           api_key=cfg["api_key"], temperature=0,
+                           streaming=True)
+        session = AgentSession(body.get("conversation_id", "default"),
+                               sandbox)
+        run_agent(model, session, body.get("message", ""),
+                  images=body.get("images") or None, emit=events.emit)
+    except Exception as exc:
+        events.emit("error", error=type(exc).__name__,
+                    detail=str(exc)[:500])
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
-        print("{} {}".format(self.command, self.path), flush=True)
+        print("{} {}".format(self.command,
+                             getattr(self, "path", "?")), flush=True)
 
     def send_json(self, status, payload):
         body = json.dumps(payload, ensure_ascii=False).encode()
@@ -37,35 +61,41 @@ class Handler(BaseHTTPRequestHandler):
             self.headers.get("Authorization", ""), "Bearer " + TOKEN)
 
     def do_GET(self):
-        if self.path == "/health":
+        parsed = urlparse(self.path)
+        if parsed.path == "/health":
             return self.send_json(200, {"ok": True})
         if not self.authorized():
             return self.send_json(401, {"error": "unauthorized"})
-        parts = self.path.strip("/").split("/")
+        parts = parsed.path.strip("/").split("/")
         if len(parts) == 3 and parts[0] == "conversations" and parts[2] == "plan":
             session = AgentSession(parts[1], sandbox)
             return self.send_json(200, session.read_plans())
+        if len(parts) == 3 and parts[0] == "tasks" and parts[2] == "events":
+            try:
+                after = int(parse_qs(parsed.query).get("after", ["0"])[0])
+            except ValueError:
+                after = 0
+            result = read_task_events(parts[1], after)
+            if result is None:
+                return self.send_json(404, {"error": "task not found"})
+            return self.send_json(200, result)
         return self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
         if not self.authorized():
             return self.send_json(401, {"error": "unauthorized"})
-        if self.path != "/chat":
+        if urlparse(self.path).path != "/chat":
             return self.send_json(404, {"error": "not found"})
         length = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(length).decode())
         cfg = body.get("model") or {}
         if not (cfg.get("endpoint") and cfg.get("model") and cfg.get("api_key")):
             return self.send_json(400, {"error": "model endpoint/model/api_key required"})
-        model = ChatOpenAI(base_url=cfg["endpoint"], model=cfg["model"],
-                           api_key=cfg["api_key"], temperature=0)
-        session = AgentSession(body.get("conversation_id", "default"), sandbox)
-        try:
-            result = run_agent(model, session, body.get("message", ""), images=body.get("images") or None)
-        except Exception as exc:
-            return self.send_json(500, {"error": type(exc).__name__,
-                                        "detail": str(exc)[:500]})
-        return self.send_json(200, result)
+        events = TaskEvents()
+        threading.Thread(target=run_task, args=(events, body),
+                         daemon=True).start()
+        return self.send_json(202, {"task_id": events.task_id,
+                                    "status": "running"})
 
 
 def main():

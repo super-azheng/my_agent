@@ -15,8 +15,10 @@ step can be predicted, explained, and modified.
 """
 import json
 import os
+import threading
 import time
 import urllib.request
+import uuid
 from pathlib import Path
 
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
@@ -44,6 +46,98 @@ list of files produced. Tool observations are truncated to 200
 characters; full results are in the log files and can be retrieved
 with the log search tool. Text you output normally is shown to the
 user as progress."""
+
+
+class TaskEvents:
+    """Append-only event log for one async task.
+
+    Every event (intent/plan/progress/token/tool/terminate/error) is
+    one JSON line in LOG_ROOT/tasks/<task_id>/events.jsonl with a
+    monotonically increasing seq, so clients poll incrementally with
+    ?after=N and can resume after disconnect/refresh without loss.
+    Token events carry the incremental delta text, never cumulative.
+    """
+
+    def __init__(self, task_id=None):
+        self.task_id = task_id or uuid.uuid4().hex[:16]
+        self.dir = LOG_ROOT / "tasks" / self.task_id
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.path = self.dir / "events.jsonl"
+        self.path.touch(exist_ok=True)  # pollable before first event
+        self._lock = threading.Lock()
+        self.seq = 0
+        if self.path.exists():
+            self.seq = sum(1 for _ in self.path.open(encoding="utf-8"))
+
+    def emit(self, event_type, **fields):
+        with self._lock:
+            self.seq += 1
+            event = {"seq": self.seq, "ts": time.time(),
+                     "type": event_type}
+            event.update(fields)
+            with open(self.path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+                fh.flush()
+            return event
+
+
+def read_task_events(task_id, after=0):
+    """Incremental read: events with seq > after, plus task status."""
+    if not task_id or not all(c.isalnum() or c in "-_" for c in task_id):
+        return None
+    path = LOG_ROOT / "tasks" / task_id / "events.jsonl"
+    if not path.exists():
+        return None
+    events, status, last_seq = [], "running", 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue  # tolerate a partially written last line
+        last_seq = max(last_seq, event.get("seq", 0))
+        if event.get("type") == "terminate":
+            status = "done"
+        elif event.get("type") == "error":
+            status = "error"
+        if event.get("seq", 0) > after:
+            events.append(event)
+    return {"task_id": task_id, "status": status,
+            "last_seq": last_seq, "events": events}
+
+
+def _chunk_text(chunk):
+    content = getattr(chunk, "content", "")
+    if isinstance(content, str):
+        return content
+    parts = []
+    for part in content or []:
+        if isinstance(part, dict) and part.get("type") == "text":
+            parts.append(part.get("text", ""))
+        elif isinstance(part, str):
+            parts.append(part)
+    return "".join(parts)
+
+
+def stream_model(model, messages, emit=None, stage="react"):
+    """Stream one model call, emitting a token event per text delta.
+
+    Chunks are aggregated with AIMessageChunk addition, which merges
+    tool_call_chunks into complete tool_calls, so the tool loop sees
+    exactly what a non-streaming invoke would return.
+    """
+    aggregated = None
+    try:
+        chunks = model.stream(messages)
+    except Exception:
+        chunks = [model.invoke(messages)]
+    for chunk in chunks:
+        delta = _chunk_text(chunk)
+        if delta and emit:
+            emit("token", stage=stage, delta=delta)
+        aggregated = chunk if aggregated is None else aggregated + chunk
+    return aggregated
 
 
 class SandboxClient:
@@ -117,6 +211,11 @@ class AgentSession:
         self.plans_touched = []
         self.terminated = None
         self.tool_attempts = {}
+        self.event_sink = None  # callable(type, **fields), set per task
+
+    def emit(self, event_type, **fields):
+        if self.event_sink:
+            self.event_sink(event_type, **fields)
 
     def log(self, kind, payload):
         entry = {"ts": time.time(), "kind": kind, "payload": payload}
@@ -141,6 +240,7 @@ class AgentSession:
         self.write_plans(data)
         if plan["plan_id"] not in self.plans_touched:
             self.plans_touched.append(plan["plan_id"])
+        self.emit("plan", plan=plan, plans=self.touched_plans())
         return plan
 
     def latest_plan(self):
@@ -163,6 +263,7 @@ class AgentSession:
         self.write_plans(data)
         if target["plan_id"] not in self.plans_touched:
             self.plans_touched.append(target["plan_id"])
+        self.emit("plan", plan=target, plans=self.touched_plans())
         return target
 
     def touched_plans(self):
@@ -319,14 +420,16 @@ execute code and commands in its sandbox via tools (exec_command,
 read_file, write_file, create/close sandbox). Never claim the agent
 cannot run code. Judge the user's intent before anything else.
 Reply with ONLY a JSON object:
-{"needs_plan": true/false, "intent": "one sentence",
- "direct_answer": "answer if needs_plan is false, else empty"}
+{"needs_plan": true/false, "intent": "one sentence"}
 needs_plan is true when the user asks to search the web, fetch a URL, run, execute, create, write,
 test, compute with code, or anything requiring tools or multiple steps.
-Questions about the agent's own capabilities: needs_plan false, and the
-direct_answer must state it can execute commands and code in the sandbox,
-read/write files, and run multi-step tasks with a plan. Simple
-questions, chat, explanations: needs_plan false."""
+Questions about the agent's own capabilities: needs_plan false.
+Simple questions, chat, explanations: needs_plan false."""
+
+ANSWER_PROMPT = """You are a sandboxed agent that CAN execute commands
+and code in its sandbox, read/write files, search the web, and run
+multi-step tasks with a plan; never claim you cannot run code. This
+message needs no tools: answer it directly and helpfully."""
 
 
 def _multimodal(text, images):
@@ -338,12 +441,17 @@ def _multimodal(text, images):
     return parts
 
 
-def judge_intent(model, session, user_message, images=None):
-    """First step for every message: intent + whether a plan is needed."""
+def judge_intent(model, session, user_message, images=None, emit=None):
+    """First step for every message: intent + whether a plan is needed.
+
+    Streamed like every model call; its JSON deltas are token events
+    with stage="intent" (clients do not render them as the reply).
+    """
     try:
-        reply = model.invoke([SystemMessage(content=INTENT_PROMPT),
-                              HumanMessage(content=_multimodal(user_message, images))])
-        text = reply.content if isinstance(reply.content, str) else ""
+        reply = stream_model(model, [SystemMessage(content=INTENT_PROMPT),
+                              HumanMessage(content=_multimodal(user_message, images))],
+                             emit=emit, stage="intent")
+        text = _chunk_text(reply)
         start, end = text.find("{"), text.rfind("}")
         verdict = json.loads(text[start:end + 1])
         verdict = {"needs_plan": bool(verdict.get("needs_plan")),
@@ -356,15 +464,43 @@ def judge_intent(model, session, user_message, images=None):
     return verdict
 
 
-def run_agent(model, session, user_message, max_cycles=MAX_CYCLES, images=None):
-    """Explicit Plan + ReAct loop. Returns a result dict for the UI."""
-    verdict = judge_intent(model, session, user_message, images)
-    if not verdict["needs_plan"] and verdict["direct_answer"]:
+def direct_answer(model, session, user_message, images=None, emit=None):
+    """No-plan reply, streamed token by token (stage="answer")."""
+    reply = stream_model(model, [SystemMessage(content=ANSWER_PROMPT),
+                          HumanMessage(content=_multimodal(user_message, images))],
+                         emit=emit, stage="answer")
+    return _chunk_text(reply)
+
+
+def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
+              images=None, emit=None):
+    """Explicit Plan + ReAct loop. Returns a result dict for the UI.
+
+    When emit is given (async task), every step also emits events:
+    intent, token (per model delta), plan, progress, tool, terminate.
+    """
+    if emit:
+        session.event_sink = emit
+    verdict = judge_intent(model, session, user_message, images, emit=emit)
+    if emit:
+        emit("intent", intent=verdict["intent"],
+             needs_plan=verdict["needs_plan"])
+    if not verdict["needs_plan"]:
         session.log("user", user_message)
-        return {"status": "terminated", "cycles": 0, "progress": [],
-                "plan": session.latest_plan(), "plans": [],
-                "intent": verdict["intent"], "needs_plan": False,
-                "summary": verdict["direct_answer"], "files": []}
+        answer = verdict["direct_answer"]
+        if answer:
+            if emit:
+                emit("token", stage="answer", delta=answer)
+        else:
+            answer = direct_answer(model, session, user_message,
+                                   images, emit=emit)
+        result = {"status": "terminated", "cycles": 0, "progress": [],
+                  "plan": session.latest_plan(), "plans": [],
+                  "intent": verdict["intent"], "needs_plan": False,
+                  "summary": answer, "files": []}
+        if emit:
+            emit("terminate", result=result)
+        return result
     tools = build_tools(session)
     tools_by_name = {t.name: t for t in tools}
     bound = model.bind_tools(tools)
@@ -376,13 +512,15 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES, images=None):
     progress = []
 
     for cycle in range(1, max_cycles + 1):
-        response = bound.invoke(messages)
+        response = stream_model(bound, messages, emit=emit, stage="react")
         messages.append(response)
         session.log("assistant", {
             "content": response.content,
             "tool_calls": getattr(response, "tool_calls", [])})
         if response.content:
             progress.append(response.content)
+            if emit:
+                emit("progress", cycle=cycle, text=response.content)
         tool_calls = getattr(response, "tool_calls", []) or []
         if not tool_calls:
             # No tool call and no termination: nudge once via observation.
@@ -412,19 +550,29 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES, images=None):
             session.tool_attempts[name] = failures + 1 if failed else 0
             session.log("tool_result", {"tool": name, "args": args,
                                         "full_result": full})
+            if emit:
+                emit("tool", tool=name, args=args, ok=not failed,
+                     observation=full[:OBSERVATION_LIMIT])
             observation = full[:OBSERVATION_LIMIT]
             messages.append(ToolMessage(content=observation,
                                         tool_call_id=call["id"]))
         if session.terminated:
-            return {"status": "terminated", "cycles": cycle,
-                    "progress": progress, "plan": session.latest_plan(),
-                    "plans": session.touched_plans(),
-                    "intent": verdict["intent"], "needs_plan": True,
-                    **session.terminated}
+            result = {"status": "terminated", "cycles": cycle,
+                      "progress": progress, "plan": session.latest_plan(),
+                      "plans": session.touched_plans(),
+                      "intent": verdict["intent"], "needs_plan": True,
+                      **session.terminated}
+            if emit:
+                emit("terminate", result=result)
+            return result
 
-    return {"status": "max_cycles", "cycles": max_cycles,
-            "progress": progress, "plan": session.latest_plan(),
-            "plans": session.touched_plans(),
-            "summary": "Reached {} cycles. Plan state shows what is done, "
-                       "not done, and still to do.".format(max_cycles),
-            "files": []}
+    result = {"status": "max_cycles", "cycles": max_cycles,
+              "progress": progress, "plan": session.latest_plan(),
+              "plans": session.touched_plans(),
+              "intent": verdict["intent"], "needs_plan": True,
+              "summary": "Reached {} cycles. Plan state shows what is done, "
+                         "not done, and still to do.".format(max_cycles),
+              "files": []}
+    if emit:
+        emit("terminate", result=result)
+    return result
