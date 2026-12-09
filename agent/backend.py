@@ -116,9 +116,17 @@ part in the next snippet, never rewrite everything or re-run data
 generation that already succeeded. run_python(reset=true) clears
 all variables when you truly want a clean state. Independent
 top-level operations in one round should be parallel tool_calls.
-Keep run_code for delivering one complete standalone script file,
+Even when the task asks for a script file, build and test
+incrementally in run_python first, then write the final script file
+at the end; do NOT start with run_code writing a huge complete
+script (one syntax error then costs many repair rounds). Keep
+run_code only for running an already-complete standalone script,
 and write_file/exec_command tool_calls for non-Python files, shell
-inspection or installs.
+inspection or installs. plan_create/plan_update_step/terminate are
+NOT kernel functions; call them as top-level tool_calls only.
+Deliver when the requested artifacts exist and are verified once;
+do not keep polishing analysis quality, anomaly thresholds or chart
+aesthetics beyond what the user asked for.
 Cost guardrail for web access: if web_search or web_fetch fails, do
 NOT detour into the sandbox with exec_command curling various APIs to
 verify the same thing more than twice. If search is unavailable,
