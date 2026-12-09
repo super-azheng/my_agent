@@ -13,10 +13,13 @@ Intent (user-confirmed, see agent/README.md):
 The loop is written out explicitly (not a black-box executor) so every
 step can be predicted, explained, and modified.
 """
+import html as _html
 import json
 import os
+import re
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -50,7 +53,226 @@ plan or terminate. When done, call terminate with a summary and the
 list of files produced. Tool observations are truncated to 200
 characters; full results are in the log files and can be retrieved
 with the log search tool. Text you output normally is shown to the
-user as progress."""
+user as progress.
+Cost guardrail for web access: if web_search or web_fetch fails, do
+NOT detour into the sandbox with exec_command curling various APIs to
+verify the same thing more than twice. If search is unavailable,
+terminate soon and state in the summary that web verification was not
+possible, answering from training knowledge with its time point noted.
+For "is that the latest / up to date" follow-ups, try web_search
+once; on failure answer from training knowledge and declare the time
+point instead of building a heavy verification plan."""
+
+
+# --- Web search: pluggable provider chain ---------------------------
+# SEARCH_PROVIDERS env sets the order, e.g. "bocha,tavily,bing,baidu,
+# duckduckgo" (the default). API providers (bocha/tavily) are skipped
+# automatically when their key env var is absent. Each provider gets
+# at most SEARCH_PROVIDER_TIMEOUT seconds; the whole chain gives up
+# after SEARCH_TOTAL_TIMEOUT so a dead network fails fast instead of
+# burning minutes and tokens. Measured from the cloud host
+# (2026-12-09): cn.bing.com and so.com reachable, baidu returns a
+# captcha page, duckduckgo times out.
+SEARCH_PROVIDERS_DEFAULT = "bocha,tavily,bing,so"
+SEARCH_PROVIDER_TIMEOUT = 8
+SEARCH_TOTAL_TIMEOUT = 25
+SEARCH_MAX_RESULTS = 8
+_SEARCH_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+              "AppleWebKit/537.36 (KHTML, like Gecko) "
+              "Chrome/126.0 Safari/537.36")
+
+
+def _clean_text(fragment):
+    text = re.sub(r"<[^>]+>", " ", fragment or "")
+    return re.sub(r"\s+", " ", _html.unescape(text)).strip()
+
+
+def _http_get_text(url, timeout):
+    req = urllib.request.Request(url, headers={"User-Agent": _SEARCH_UA})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read(800000)
+        charset = resp.headers.get_content_charset() or "utf-8"
+    return raw.decode(charset, "ignore")
+
+
+def _http_post_json(url, payload, api_key, timeout):
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode("utf-8"), method="POST",
+        headers={"User-Agent": _SEARCH_UA,
+                 "Content-Type": "application/json",
+                 "Authorization": "Bearer " + api_key})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read(800000).decode("utf-8", "ignore"))
+
+
+def parse_bing_html(page):
+    """cn.bing.com result blocks: <li class="b_algo"><h2><a>..</a></h2><p>.."""
+    results = []
+    for block in re.split(r'<li class="b_algo"', page)[1:]:
+        m = re.search(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+                      block, re.S)
+        if not m:
+            continue
+        p = (re.search(r'class="b_caption"[^>]*>\s*<p[^>]*>(.*?)</p>',
+                       block, re.S)
+             or re.search(r'<p[^>]*>(.*?)</p>', block, re.S))
+        results.append({"title": _clean_text(m.group(2)),
+                        "url": _html.unescape(m.group(1)),
+                        "snippet": _clean_text(p.group(1)) if p else ""})
+    return results
+
+
+def parse_baidu_html(page):
+    """Baidu blocks: <div class="result c-container"><h3><a>..</a></h3>..
+    Note: from the cloud host Baidu currently serves a captcha page,
+    which yields no results and the chain moves on."""
+    results = []
+    for block in re.split(r'class="result[^"]*c-container', page)[1:]:
+        m = re.search(r'<h3[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
+                      block, re.S)
+        if not m:
+            continue
+        p = re.search(r'class="[^"]*(?:c-abstract|content-right)[^"]*"[^>]*>(.*?)</(?:div|span)>',
+                      block, re.S)
+        results.append({"title": _clean_text(m.group(2)),
+                        "url": _html.unescape(m.group(1)),
+                        "snippet": _clean_text(p.group(1)) if p else ""})
+    return results
+
+
+def parse_so_html(page):
+    """so.com (360) blocks: <li class="res-list"><h3 class="res-title">
+    <a data-mdurl="real-url">..</a></h3><p class="res-desc">.."""
+    results = []
+    for block in re.split(r'<li class="res-list"', page)[1:]:
+        m = re.search(r'<h3[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+                      block, re.S)
+        if not m:
+            continue
+        md = re.search(r'data-mdurl="([^"]+)"', block)
+        p = re.search(r'class="res-desc"[^>]*>(.*?)</p>', block, re.S)
+        results.append({"title": _clean_text(m.group(2)),
+                        "url": _html.unescape(md.group(1) if md else m.group(1)),
+                        "snippet": _clean_text(p.group(1)) if p else ""})
+    return results
+
+
+def parse_duckduckgo_html(page):
+    links = re.findall(
+        r'<a[^>]+href="([^"]+)"[^>]*class=.result-link.[^>]*>(.*?)</a>', page)
+    snippets = re.findall(r"class=.result-snippet.[^>]*>(.*?)</td>", page, re.S)
+    return [{"title": _clean_text(title), "url": _html.unescape(href),
+             "snippet": _clean_text(snippets[i]) if i < len(snippets) else ""}
+            for i, (href, title) in enumerate(links)]
+
+
+def parse_bocha_json(data):
+    """Bocha web-search: data.webPages.value[] with name/url/snippet.
+    Per public API docs; pending verification with a real key."""
+    pages = ((data or {}).get("data") or {}).get("webPages") or {}
+    return [{"title": p.get("name", ""), "url": p.get("url", ""),
+             "snippet": p.get("snippet") or p.get("summary") or ""}
+            for p in pages.get("value") or []]
+
+
+def parse_tavily_json(data):
+    """Tavily search: results[] with title/url/content.
+    Per public API docs; pending verification with a real key."""
+    return [{"title": r.get("title", ""), "url": r.get("url", ""),
+             "snippet": r.get("content", "")}
+            for r in (data or {}).get("results") or []]
+
+
+def _search_bocha(query, timeout):
+    key = os.environ.get("BOCHA_API_KEY", "")
+    if not key:
+        return None  # no key: provider skipped, not a failure
+    data = _http_post_json(
+        "https://api.bochaai.com/v1/web-search",
+        {"query": query, "freshness": "noLimit", "summary": True,
+         "count": SEARCH_MAX_RESULTS}, key, timeout)
+    return parse_bocha_json(data)
+
+
+def _search_tavily(query, timeout):
+    key = os.environ.get("TAVILY_API_KEY", "")
+    if not key:
+        return None
+    data = _http_post_json(
+        "https://api.tavily.com/search",
+        {"query": query, "max_results": SEARCH_MAX_RESULTS,
+         "search_depth": "basic"}, key, timeout)
+    return parse_tavily_json(data)
+
+
+def _search_bing(query, timeout):
+    url = "https://cn.bing.com/search?q=" + urllib.parse.quote(query)
+    return parse_bing_html(_http_get_text(url, timeout))
+
+
+def _search_baidu(query, timeout):
+    url = "https://www.baidu.com/s?wd=" + urllib.parse.quote(query)
+    return parse_baidu_html(_http_get_text(url, timeout))
+
+
+def _search_so(query, timeout):
+    url = "https://www.so.com/s?q=" + urllib.parse.quote(query)
+    return parse_so_html(_http_get_text(url, timeout))
+
+
+def _search_duckduckgo(query, timeout):
+    url = "https://lite.duckduckgo.com/lite/?q=" + urllib.parse.quote(query)
+    return parse_duckduckgo_html(_http_get_text(url, timeout))
+
+
+SEARCH_PROVIDER_FUNCS = {
+    "bocha": _search_bocha,
+    "tavily": _search_tavily,
+    "bing": _search_bing,
+    "baidu": _search_baidu,
+    "so": _search_so,
+    "duckduckgo": _search_duckduckgo,
+}
+
+
+def run_web_search(query, providers=None, provider_funcs=None):
+    """Try providers in order; first non-empty result wins.
+
+    Returns the historical shape {"query", "results": [{title, url,
+    snippet}]} plus "provider". All providers failing/empty returns
+    {"query", "results": [], "error": ...} quickly (bounded by
+    SEARCH_TOTAL_TIMEOUT) so the agent can terminate instead of
+    detouring. Providers returning None are skipped (missing API key).
+    """
+    if providers is None:
+        providers = [p.strip() for p in os.environ.get(
+            "SEARCH_PROVIDERS", SEARCH_PROVIDERS_DEFAULT).split(",")
+            if p.strip()]
+    funcs = provider_funcs or SEARCH_PROVIDER_FUNCS
+    deadline = time.time() + SEARCH_TOTAL_TIMEOUT
+    failures = []
+    for name in providers:
+        func = funcs.get(name)
+        if func is None:
+            failures.append("{}: unknown provider".format(name))
+            continue
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            failures.append("{}: skipped, total timeout".format(name))
+            break
+        try:
+            results = func(query, min(SEARCH_PROVIDER_TIMEOUT, remaining))
+        except Exception as exc:
+            failures.append("{}: {}".format(name, exc))
+            continue
+        if results is None:
+            continue  # skipped (no API key configured)
+        results = [r for r in results if r.get("url")][:SEARCH_MAX_RESULTS]
+        if results:
+            return {"query": query, "provider": name, "results": results}
+        failures.append("{}: no results".format(name))
+    return {"query": query, "results": [],
+            "error": "all search providers failed: " + "; ".join(failures)}
 
 
 class TaskEvents:
@@ -420,23 +642,16 @@ def build_tools(session):
 
     @tool
     def web_search(query: str) -> str:
-        """Search the web. Returns titles, URLs and snippets."""
-        import re as _re
-        import urllib.parse as _up
-        url = "https://lite.duckduckgo.com/lite/?q=" + _up.quote(query)
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        try:
-            html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "ignore")
-        except Exception as exc:
-            return json.dumps({"error": str(exc)}, ensure_ascii=False)
-        links = _re.findall(r'<a[^>]+href="([^"]+)"[^>]*class=.result-link.[^>]*>(.*?)</a>', html)
-        snippets = _re.findall(r"class=.result-snippet.[^>]*>(.*?)</td>", html, _re.S)
-        clean = lambda t: _re.sub(r"<[^>]+>", "", t).strip()
-        results = []
-        for i, (href, title) in enumerate(links[:8]):
-            results.append({"title": clean(title), "url": href,
-                            "snippet": clean(snippets[i]) if i < len(snippets) else ""})
-        return json.dumps({"query": query, "results": results}, ensure_ascii=False)
+        """Search the web. Returns titles, URLs and snippets.
+
+        Tries the configured provider chain (SEARCH_PROVIDERS env,
+        default bocha,tavily,bing,so) with short
+        per-provider timeouts; fails fast with a clear error when
+        every provider is unreachable. On failure, do not detour into
+        sandbox curl verification more than twice; terminate and say
+        web verification was not possible.
+        """
+        return json.dumps(run_web_search(query), ensure_ascii=False)
 
     @tool
     def web_fetch(url: str) -> str:
@@ -486,6 +701,11 @@ Reply with ONLY a JSON object:
 {"needs_plan": true/false, "intent": "one sentence"}
 needs_plan is true when the user asks to search the web, fetch a URL, run, execute, create, write,
 test, compute with code, or anything requiring tools or multiple steps.
+Exception: "is that the latest / up to date" follow-ups about a prior
+answer need at most one web_search, not a heavy verification plan;
+if search fails, answer from training knowledge and declare the time
+point. Never plan sandbox curl detours to verify the same fact after
+web_search/web_fetch failure (at most two such attempts).
 Questions about the agent's own capabilities: needs_plan false.
 Simple questions, chat, explanations: needs_plan false.
 Prior conversation turns may precede the current message; judge the
