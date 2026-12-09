@@ -12,7 +12,9 @@ import json
 import os
 import re
 import secrets
+import select
 import subprocess
+import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -122,6 +124,10 @@ def create_sandbox():
 
 
 def destroy_sandbox(sandbox_id: str):
+    with kernels_lock:
+        keys = [k for k in kernels if k[0] == sandbox_id]
+    for key in keys:
+        _drop_kernel(*key)
     run_docker(["rm", "-f", container_name(sandbox_id)], timeout=30)
     sandboxes.pop(sandbox_id, None)
 
@@ -153,6 +159,247 @@ def exec_in_sandbox(sandbox_id: str, command: str, timeout: int):
             "timed_out": True,
             "duration_ms": int((time.time() - started) * 1000),
         }
+
+
+# --- Persistent Python kernels (one per conversation session) -------
+# A kernel is a long-lived `docker exec -i ... python3 kernel.py`
+# process inside the sandbox container; variables survive across
+# exec calls. The agent backend drives it through the kernel
+# endpoints below. When model code calls an injected tool function,
+# the kernel emits a tool_request and blocks; this service returns it
+# to the backend, which executes the tool through its guarded layer
+# and posts the result back (tool_result endpoint) to resume the
+# same exec. No token/key is passed into the container for this.
+KERNEL_SESSION_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+kernels = {}  # (sandbox_id, session_id) -> kernel record
+kernels_lock = threading.Lock()
+
+
+def _kernel_source_path():
+    return Path(__file__).resolve().parent / "kernel.py"
+
+
+class KernelRecord:
+    def __init__(self, proc):
+        self.proc = proc
+        self.buffer = b""
+        self.lock = threading.Lock()  # held across an exec+tool relay
+        self.pending = False  # waiting for a tool_result from backend
+        self.stderr_tail = []
+        self._drain = threading.Thread(target=self._drain_stderr,
+                                       daemon=True)
+        self._drain.start()
+
+    def _drain_stderr(self):
+        try:
+            for line in self.proc.stderr:
+                self.stderr_tail.append(line.rstrip())
+                del self.stderr_tail[:-20]
+        except Exception:
+            pass
+
+    def send(self, message):
+        self.proc.stdin.write(
+            (json.dumps(message, ensure_ascii=False) + "\n").encode())
+        self.proc.stdin.flush()
+
+    def read_message(self, timeout):
+        """One JSON line from the kernel, or None on timeout/EOF."""
+        deadline = time.time() + timeout
+        while b"\n" not in self.buffer:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                return None
+            ready, _, _ = select.select([self.proc.stdout], [], [],
+                                        remaining)
+            if not ready:
+                return None
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            if not chunk:
+                return None  # EOF: kernel died
+            self.buffer += chunk
+        line, self.buffer = self.buffer.split(b"\n", 1)
+        return json.loads(line.decode("utf-8", "replace"))
+
+    def alive(self):
+        return self.proc.poll() is None
+
+    def kill(self):
+        try:
+            self.proc.kill()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=5)
+        except Exception:
+            pass
+
+
+def _install_kernel_file(sandbox_id):
+    """Copy kernel.py into the workspace (container sees /workspace)."""
+    source = _kernel_source_path()
+    if not source.is_file():
+        raise RuntimeError("kernel.py missing next to sandbox server")
+    target_dir = workspace_dir(sandbox_id) / ".kernel"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / "kernel.py"
+    data = source.read_bytes()
+    if not target.is_file() or target.read_bytes() != data:
+        target.write_bytes(data)
+    for path in (target_dir, target):
+        try:
+            os.chown(path, 1000, 1000)
+        except OSError:
+            pass
+
+
+def _start_kernel(sandbox_id, session_id):
+    _install_kernel_file(sandbox_id)
+    session_dir = workspace_dir(sandbox_id) / "sessions" / session_id
+    session_dir.mkdir(parents=True, exist_ok=True)
+    for path in (session_dir.parent, session_dir):
+        try:
+            os.chown(path, 1000, 1000)
+        except OSError:
+            pass
+    proc = subprocess.Popen(
+        ["docker", "exec", "-i",
+         "-w", "/workspace/sessions/" + session_id,
+         container_name(sandbox_id),
+         "python3", "/workspace/.kernel/kernel.py", session_id],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE)
+    record = KernelRecord(proc)
+    ready = record.read_message(timeout=60)
+    if not ready or ready.get("type") != "ready":
+        tail = "; ".join(record.stderr_tail[-5:])
+        record.kill()
+        raise RuntimeError("kernel failed to start: " + tail[:500])
+    return record
+
+
+def _get_kernel(sandbox_id, session_id):
+    key = (sandbox_id, session_id)
+    with kernels_lock:
+        record = kernels.get(key)
+        if record is not None and not record.alive():
+            kernels.pop(key, None)
+            record = None
+        if record is None:
+            record = _start_kernel(sandbox_id, session_id)
+            kernels[key] = record
+        return record
+
+
+def _drop_kernel(sandbox_id, session_id):
+    with kernels_lock:
+        record = kernels.pop((sandbox_id, session_id), None)
+    if record is not None:
+        record.kill()
+    return record
+
+
+def _kernel_reply(sandbox_id, session_id, record, timeout):
+    """Read the kernel's next message for an in-flight exec.
+
+    Returns the HTTP payload: tool_request (exec stays pending, lock
+    kept) or done (lock released). Timeout/EOF kills the kernel; the
+    next exec starts a fresh one and the payload says state_reset.
+    """
+    message = record.read_message(timeout=timeout)
+    if message is None:
+        _drop_kernel(sandbox_id, session_id)
+        if record.lock.locked():
+            record.lock.release()
+        return {"status": "done", "stdout": "", "result": None,
+                "error": "kernel timed out or died and was restarted; "
+                         "variables from earlier rounds are lost "
+                         "(state reset)",
+                "timed_out": True, "state_reset": True}
+    if message.get("type") == "tool_request":
+        record.pending = True
+        return {"status": "tool_request", "id": message.get("id"),
+                "tool": message.get("tool"), "args": message.get("args")}
+    record.pending = False
+    if record.lock.locked():
+        record.lock.release()
+    return {"status": "done", "stdout": message.get("stdout", ""),
+            "result": message.get("result"),
+            "error": message.get("error"),
+            "timed_out": bool(message.get("timed_out")),
+            "state_reset": False}
+
+
+def kernel_exec(sandbox_id, session_id, code, timeout):
+    timeout = max(1, min(int(timeout or 180), MAX_TIMEOUT * 5))
+    record = _get_kernel(sandbox_id, session_id)
+    if record.pending:
+        # A previous exec is still waiting for its tool_result; the
+        # backend relay was abandoned. Restart for a clean state.
+        _drop_kernel(sandbox_id, session_id)
+        record = _get_kernel(sandbox_id, session_id)
+        state_reset = True
+    else:
+        state_reset = False
+    if not record.lock.acquire(timeout=timeout + 60):
+        return {"status": "done", "stdout": "", "result": None,
+                "error": "kernel busy with another exec",
+                "timed_out": False, "state_reset": False}
+    try:
+        record.send({"type": "exec", "code": code, "timeout": timeout})
+    except Exception as exc:
+        _drop_kernel(sandbox_id, session_id)
+        record.lock.release()
+        return {"status": "done", "stdout": "", "result": None,
+                "error": "kernel write failed ({}); state reset".format(exc),
+                "timed_out": False, "state_reset": True}
+    reply = _kernel_reply(sandbox_id, session_id, record, timeout + 30)
+    if state_reset and reply.get("status") == "done":
+        reply["state_reset"] = True
+    return reply
+
+
+def kernel_tool_result(sandbox_id, session_id, request_id, result,
+                       timeout):
+    with kernels_lock:
+        record = kernels.get((sandbox_id, session_id))
+    if record is None or not record.pending:
+        return {"status": "done", "stdout": "", "result": None,
+                "error": "no pending tool request for this kernel; "
+                         "state reset", "timed_out": False,
+                "state_reset": True}
+    timeout = max(1, min(int(timeout or 180), MAX_TIMEOUT * 5))
+    try:
+        record.send({"type": "tool_result", "id": request_id,
+                     "result": result})
+    except Exception as exc:
+        _drop_kernel(sandbox_id, session_id)
+        if record.lock.locked():
+            record.lock.release()
+        return {"status": "done", "stdout": "", "result": None,
+                "error": "kernel write failed ({}); state reset".format(exc),
+                "timed_out": False, "state_reset": True}
+    return _kernel_reply(sandbox_id, session_id, record, timeout + 30)
+
+
+def kernel_reset(sandbox_id, session_id):
+    with kernels_lock:
+        record = kernels.get((sandbox_id, session_id))
+    if record is None:
+        return {"ok": True, "note": "no kernel running"}
+    if record.pending or not record.alive():
+        _drop_kernel(sandbox_id, session_id)
+        return {"ok": True, "note": "kernel restarted"}
+    with record.lock:
+        try:
+            record.send({"type": "reset"})
+            message = record.read_message(timeout=30)
+        except Exception:
+            message = None
+        if not message or message.get("type") != "reset_done":
+            _drop_kernel(sandbox_id, session_id)
+            return {"ok": True, "note": "kernel restarted"}
+    return {"ok": True}
 
 
 def safe_workspace_path(sandbox_id: str, relative: str) -> Path:
@@ -211,6 +458,26 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:  # noqa: BLE001 - report to caller
                 return self.send_json(500, {"error": str(exc)})
             return self.send_json(201, {"sandbox_id": sandbox_id})
+        km = re.match(
+            r"^/sandboxes/([a-f0-9]{12})/kernel/([A-Za-z0-9_-]{1,64})/"
+            r"(exec|tool_result|reset)$", self.path)
+        if km:
+            sandbox_id, session_id, action = km.groups()
+            if sandbox_id not in sandboxes:
+                return self.send_json(404, {"error": "sandbox not found"})
+            try:
+                if action == "exec":
+                    return self.send_json(200, kernel_exec(
+                        sandbox_id, session_id, body.get("code", ""),
+                        body.get("timeout", 180)))
+                if action == "tool_result":
+                    return self.send_json(200, kernel_tool_result(
+                        sandbox_id, session_id, body.get("id"),
+                        body.get("result"), body.get("timeout", 180)))
+                return self.send_json(
+                    200, kernel_reset(sandbox_id, session_id))
+            except Exception as exc:  # noqa: BLE001
+                return self.send_json(500, {"error": str(exc)})
         m = re.match(r"^/sandboxes/([a-f0-9]{12})/(exec|files/read|files/write)$", self.path)
         if not m:
             return self.send_json(404, {"error": "not found"})

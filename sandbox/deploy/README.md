@@ -5,7 +5,7 @@
 ```bash
 # 1. 放代码
 mkdir -p /opt/my-agent/sandbox /var/lib/my-agent/workspaces
-cp sandbox/server.py /opt/my-agent/sandbox/
+cp sandbox/server.py sandbox/kernel.py /opt/my-agent/sandbox/  # kernel.py 必须与 server.py 同目录
 
 # 2. 写环境变量（令牌自己生成，不要提交到仓库）
 cat > /etc/my-agent-sandbox.env <<EOF

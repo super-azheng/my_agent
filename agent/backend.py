@@ -48,7 +48,7 @@ MAX_TOOL_ATTEMPTS = 3
 HISTORY_MAX_MESSAGES = 20
 HISTORY_MAX_CHARS = 4000
 
-SYSTEM_PROMPT = """You are a Plan + ReAct agent with a real sandbox: you CAN and MUST execute commands and code with exec_command when the task requires it, never claim you cannot run code.
+SYSTEM_PROMPT = """You are a Plan + ReAct agent with a real sandbox: you CAN and MUST execute code with run_python (and commands with exec_command) when the task requires it, never claim you cannot run code.
 First judge whether the user's message needs a plan. Simple questions
 or chat that need no tools: answer directly and call terminate with
 your answer as the summary, without creating a plan. Tasks that need
@@ -97,16 +97,28 @@ in the sandbox, so matplotlib charts must use English labels/titles
 (Chinese text in Markdown reports is fine); do not spend calls
 downloading fonts. Prefer writing one complete script and running it
 over exploratory ls/cat rounds.
-Code-as-Action (primary way to do multi-step work): use run_code
-with ONE complete Python script that does the whole job in a single
-call (generate data, aggregate, chart, write report files, print a
-short verification summary). Write the complete script first, then
-run it; do NOT write a little, run, patch, re-run in many small
-rounds unless run_code reports an error you must fix. Independent
-operations in one round should be parallel tool_calls in the same
-generation, not one call per round. Keep write_file/exec_command
-for non-Python files, shell inspection, installs, or interactive
-steps run_code cannot express.
+Code-as-Action (primary way to do multi-step work): use run_python,
+a PERSISTENT Python kernel. Variables survive across calls (df from
+an earlier round is directly usable; cwd is your session directory),
+so write SHORT snippets, not a whole script every round: one snippet
+can compose many steps with loops/conditions/data flow. Tool
+functions injected into the kernel, callable directly from your
+code, each returning the same dict as the tool observation:
+  web_search(query), web_fetch(url), read_file(path),
+  write_file(path, content), exec_command(command, timeout=60),
+  search_log(keyword="", index=0)
+Example: results = [web_search(q) for q in queries]; then process
+and write_file("shared/report.md", text) in the same snippet.
+The last expression's value comes back as result (REPL-style);
+print() output comes back as stdout. On error you get the traceback
+and the kernel plus its variables survive: fix ONLY the failing
+part in the next snippet, never rewrite everything or re-run data
+generation that already succeeded. run_python(reset=true) clears
+all variables when you truly want a clean state. Independent
+top-level operations in one round should be parallel tool_calls.
+Keep run_code for delivering one complete standalone script file,
+and write_file/exec_command tool_calls for non-Python files, shell
+inspection or installs.
 Cost guardrail for web access: if web_search or web_fetch fails, do
 NOT detour into the sandbox with exec_command curling various APIs to
 verify the same thing more than twice. If search is unavailable,
@@ -505,7 +517,7 @@ class SandboxClient:
         self.token = token
         self.sandbox_id = None
 
-    def _call(self, method, path, body=None):
+    def _call(self, method, path, body=None, timeout=180):
         req = urllib.request.Request(
             self.base_url + path,
             data=json.dumps(body).encode() if body is not None else None,
@@ -513,7 +525,7 @@ class SandboxClient:
             headers={"Authorization": "Bearer " + self.token,
                      "Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode())
         except urllib.error.HTTPError as exc:
             return {"error": "sandbox HTTP {}".format(exc.code),
@@ -548,6 +560,39 @@ class SandboxClient:
             return ready
         return self._call("POST", "/sandboxes/{}/files/read".format(self.sandbox_id),
                           {"path": path})
+
+    # Persistent kernel (one per conversation, inside the container).
+    # kernel_exec may return status="tool_request": model code called
+    # an injected tool function and is blocked waiting; the backend
+    # executes that tool through its guarded layer and resumes the
+    # same exec with kernel_tool_result. Repeat until status="done".
+    def kernel_exec(self, session_id, code, timeout=180):
+        ready = self.ensure_sandbox()
+        if "error" in ready:
+            return ready
+        return self._call(
+            "POST",
+            "/sandboxes/{}/kernel/{}/exec".format(
+                self.sandbox_id, session_id),
+            {"code": code, "timeout": timeout}, timeout=timeout + 120)
+
+    def kernel_tool_result(self, session_id, request_id, result,
+                           timeout=180):
+        return self._call(
+            "POST",
+            "/sandboxes/{}/kernel/{}/tool_result".format(
+                self.sandbox_id, session_id),
+            {"id": request_id, "result": result, "timeout": timeout},
+            timeout=timeout + 120)
+
+    def kernel_reset(self, session_id):
+        ready = self.ensure_sandbox()
+        if "error" in ready:
+            return ready
+        return self._call(
+            "POST",
+            "/sandboxes/{}/kernel/{}/reset".format(
+                self.sandbox_id, session_id), {})
 
     def close(self):
         if self.sandbox_id:
@@ -685,7 +730,78 @@ class AgentSession:
         return {"keyword": keyword, "hits": hits[-20:]}
 
 
+def guarded_tool_invoke(session, name, args, invoke):
+    """Execute one tool call under the shared guardrails.
+
+    At most MAX_TOOL_ATTEMPTS consecutive failures per tool; a success
+    resets the count; a locked tool is not executed and its count
+    stays at the limit. The observation always reports
+    consecutive_failures/failure_limit/failures_remaining. The full
+    result is persisted with a stable tool_call_index and emitted as
+    a tool event. Used for top-level tool_calls AND for tool
+    functions called from inside run_python code, so both paths share
+    counting, locking, indexing and UI events.
+    Returns (full_observation_json, failed_bool).
+    """
+    failures = session.tool_attempts.get(name, 0)
+    locked = failures >= MAX_TOOL_ATTEMPTS and name != "terminate"
+    if locked:
+        full = json.dumps({
+            "error": "tool {} is LOCKED for the rest of this "
+                     "task after {} consecutive failures "
+                     "(attempted more than {} times). Do NOT "
+                     "call {} again in this task; use other "
+                     "tools, or terminate explaining the "
+                     "blockage. 该工具在本任务内已锁定，"
+                     "不要再调用，改用其他工具或 terminate "
+                     "说明。".format(name, MAX_TOOL_ATTEMPTS,
+                                    MAX_TOOL_ATTEMPTS, name)},
+            ensure_ascii=False)
+    else:
+        try:
+            full = invoke(args)
+        except Exception as exc:  # tool layer must report fully
+            full = json.dumps({"error": type(exc).__name__,
+                               "detail": str(exc)})
+    try:
+        parsed = json.loads(full)
+    except (ValueError, TypeError):
+        parsed = {}
+    if not isinstance(parsed, dict):
+        parsed = {"result": parsed}
+    failed = bool(parsed.get("error")) or \
+        parsed.get("exit_code") not in (0, None)
+    if locked:
+        count = failures
+    else:
+        count = failures + 1 if failed else 0
+    session.tool_attempts[name] = count
+    parsed["consecutive_failures"] = count
+    parsed["failure_limit"] = MAX_TOOL_ATTEMPTS
+    parsed["failures_remaining"] = max(0, MAX_TOOL_ATTEMPTS - count)
+    if failed and count >= MAX_TOOL_ATTEMPTS and not locked:
+        parsed["note"] = (
+            "tool {} has reached the consecutive-failure limit "
+            "and is now LOCKED for the rest of this task; do "
+            "not call it again, use other tools or terminate "
+            "explaining the blockage.".format(name))
+    full = json.dumps(parsed, ensure_ascii=False)
+    index = session.record_tool_result(name, args, full)
+    session.emit("tool", tool=name, args=args, ok=not failed,
+                 tool_call_index=index,
+                 observation=full[:OBSERVATION_LIMIT])
+    return full, failed, index
+
+
+# Tool functions injected into the persistent kernel. Plan/terminate
+# stay top-level tool_calls; run_python/run_code are not callable
+# from inside code (no recursion).
+KERNEL_TOOL_NAMES = ("web_search", "web_fetch", "read_file",
+                     "write_file", "exec_command", "search_log")
+
+
 def build_tools(session):
+    registry = {}  # name -> tool, filled at the end; run_python uses it
     @tool
     def plan_create(steps_json: str) -> str:
         """Create a new plan for this message. steps_json: JSON list of
@@ -799,6 +915,62 @@ def build_tools(session):
         return json.dumps(result, ensure_ascii=False)
 
     @tool
+    def run_python(code: str, timeout: int = 180,
+                   reset: bool = False) -> str:
+        """Run a short Python snippet in the PERSISTENT kernel.
+
+        Variables survive across calls (df from an earlier round is
+        directly usable), cwd is the session directory. Injected
+        tool functions callable from the code (each returns the same
+        dict as the tool observation):
+          web_search(query), web_fetch(url), read_file(path),
+          write_file(path, content), exec_command(command, timeout=60),
+          search_log(keyword="", index=0)
+        Compose them with loops/conditions/data flow in ONE snippet
+        instead of one tool_call per round. Returns stdout, result
+        (repr of the last expression, REPL-style), error (traceback
+        or null; the kernel and its variables survive errors),
+        timed_out, state_reset and inner_tool_calls. On error, fix
+        only the failing part in the next snippet; do not rewrite
+        everything. reset=true clears all variables first.
+        """
+        conv = session.conversation_id
+        if reset:
+            session.sandbox.kernel_reset(conv)
+        reply = session.sandbox.kernel_exec(conv, code, timeout)
+        inner = []
+        # Relay: model code calling an injected tool function blocks
+        # in the kernel; execute it here under the same guardrails
+        # (failure counting/locking/index/events), then resume.
+        while isinstance(reply, dict) and \
+                reply.get("status") == "tool_request":
+            name = reply.get("tool")
+            args = reply.get("args") or {}
+            if name in KERNEL_TOOL_NAMES and name in registry:
+                full, failed, index = guarded_tool_invoke(
+                    session, name, args, registry[name].invoke)
+                result = json.loads(full)
+            else:
+                failed, index = True, None
+                result = {"error": "tool {!r} is not available inside "
+                                   "run_python".format(name)}
+            inner.append({"tool": name, "ok": not failed,
+                          "tool_call_index": index})
+            reply = session.sandbox.kernel_tool_result(
+                conv, reply.get("id"), result, timeout)
+        if not isinstance(reply, dict):
+            reply = {"error": "kernel reply not a dict: {!r}".format(reply)}
+        out = {"stdout": reply.get("stdout", ""),
+               "result": reply.get("result"),
+               "error": reply.get("error"),
+               "timed_out": bool(reply.get("timed_out")),
+               "state_reset": bool(reply.get("state_reset")),
+               "inner_tool_calls": inner}
+        if reply.get("detail"):
+            out["detail"] = reply["detail"]
+        return json.dumps(out, ensure_ascii=False)
+
+    @tool
     def create_sandbox() -> str:
         """Create the sandbox (shared across conversations, max one)."""
         return json.dumps(session.sandbox.ensure_sandbox(), ensure_ascii=False)
@@ -869,14 +1041,17 @@ def build_tools(session):
                               "files": json.loads(files_json)}
         return json.dumps(session.terminated, ensure_ascii=False)
 
-    return [plan_create, plan_set, plan_get, plan_update_step, run_code,
-            exec_command, read_file, write_file, create_sandbox,
-            close_sandbox, search_log, web_search, web_fetch, terminate]
+    tools = [plan_create, plan_set, plan_get, plan_update_step,
+             run_python, run_code,
+             exec_command, read_file, write_file, create_sandbox,
+             close_sandbox, search_log, web_search, web_fetch, terminate]
+    registry.update({t.name: t for t in tools})
+    return tools
 
 
 INTENT_PROMPT = """You are the intent judge for a sandboxed agent that CAN
-execute code and commands in its sandbox via tools (run_code,
-exec_command, read_file, write_file, create/close sandbox). Never claim the agent
+execute code and commands in its sandbox via tools (run_python,
+run_code, exec_command, read_file, write_file, create/close sandbox). Never claim the agent
 cannot run code. Judge the user's intent before anything else.
 Reply with ONLY a JSON object:
 {"needs_plan": true/false, "intent": "one sentence"}
@@ -1171,59 +1346,8 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
         fresh_tool_call_ids = set()
         for call in tool_calls:
             name, args = call["name"], call.get("args", {})
-            failures = session.tool_attempts.get(name, 0)
-            locked = failures >= MAX_TOOL_ATTEMPTS and name != "terminate"
-            if locked:
-                full = json.dumps({
-                    "error": "tool {} is LOCKED for the rest of this "
-                             "task after {} consecutive failures "
-                             "(attempted more than {} times). Do NOT "
-                             "call {} again in this task; use other "
-                             "tools, or terminate explaining the "
-                             "blockage. 该工具在本任务内已锁定，"
-                             "不要再调用，改用其他工具或 terminate "
-                             "说明。".format(name, MAX_TOOL_ATTEMPTS,
-                                            MAX_TOOL_ATTEMPTS, name)},
-                    ensure_ascii=False)
-            else:
-                try:
-                    full = tools_by_name[name].invoke(args)
-                except Exception as exc:  # tool layer must report fully
-                    full = json.dumps({"error": type(exc).__name__,
-                                       "detail": str(exc)})
-            # Retry rule: at most 3 consecutive failures of the same
-            # tool; a success resets the count. The observation always
-            # reports the count so the model knows attempts remaining;
-            # a locked tool is not executed and its count stays at the
-            # limit (retrying it only wastes tokens).
-            try:
-                parsed = json.loads(full)
-            except ValueError:
-                parsed = {}
-            if not isinstance(parsed, dict):
-                parsed = {"result": parsed}
-            failed = bool(parsed.get("error")) or parsed.get("exit_code") not in (0, None)
-            if locked:
-                count = failures
-            else:
-                count = failures + 1 if failed else 0
-            session.tool_attempts[name] = count
-            parsed["consecutive_failures"] = count
-            parsed["failure_limit"] = MAX_TOOL_ATTEMPTS
-            parsed["failures_remaining"] = max(
-                0, MAX_TOOL_ATTEMPTS - count)
-            if failed and count >= MAX_TOOL_ATTEMPTS and not locked:
-                parsed["note"] = (
-                    "tool {} has reached the consecutive-failure limit "
-                    "and is now LOCKED for the rest of this task; do "
-                    "not call it again, use other tools or terminate "
-                    "explaining the blockage.".format(name))
-            full = json.dumps(parsed, ensure_ascii=False)
-            index = session.record_tool_result(name, args, full)
-            if emit:
-                emit("tool", tool=name, args=args, ok=not failed,
-                     tool_call_index=index,
-                     observation=full[:OBSERVATION_LIMIT])
+            full, failed, index = guarded_tool_invoke(
+                session, name, args, tools_by_name[name].invoke)
             # Current round: the agent sees the complete result.
             messages.append(ToolMessage(
                 content=full_observation(full, index),
