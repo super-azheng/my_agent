@@ -17,6 +17,7 @@ Intent (user-confirmed, see agent/README.md):
 The loop is written out explicitly (not a black-box executor) so every
 step can be predicted, explained, and modified.
 """
+import base64
 import html as _html
 import json
 import os
@@ -58,11 +59,14 @@ SYSTEM_PROMPT = """You are a Plan + ReAct agent with a real sandbox: you CAN and
 First judge whether the user's message needs a plan. Simple questions
 or chat that need no tools: answer directly and call terminate with
 your answer as the summary, without creating a plan. Tasks that need
-tools or multiple steps: create a new plan with plan_create (steps
-with sequence number, content, status), or if the message continues
-or changes the latest existing plan, modify that latest plan instead.
-Then loop: think, call a tool, observe. Update plan step statuses as
-you go. A tool may fail at most 3 consecutive times; after each
+tools or multiple steps: a plan is normally already created together
+with the intent judgment and given to you below; do not recreate it.
+Only if no plan was given, create one with plan_create (steps with
+sequence number, content, status, artifacts, checks), or if the
+message continues or changes the latest existing plan, modify that
+latest plan instead. Then loop: think, call a tool, observe. Plan
+step statuses advance automatically from declared artifacts/checks;
+update them manually only to correct a wrong automatic status. A tool may fail at most 3 consecutive times; after each
 failure, adjust before retrying. Every tool observation reports
 consecutive_failures, failure_limit (3) and failures_remaining for
 that tool, so you always know how many attempts are left; a success
@@ -145,6 +149,27 @@ polishing: no rewording the report, no retuning parameters or
 anomaly thresholds, no chart-aesthetic tweaks, no extra analysis
 beyond what the user asked for. Continue working only while a
 criterion is unmet or a step actually failed.
+Plan step acceptance (mandatory for steps producing files): each
+step in steps_json may declare "artifacts": [paths] (outputs that
+step must produce, same path rules as file tools, e.g.
+"shared/report.md") and "checks": [programmatic acceptance checks].
+Supported checks: {"type":"file_exists","path":P},
+{"type":"min_size","path":P,"bytes":N},
+{"type":"csv_rows","path":P,"min_rows":N} (data rows, header
+excluded), {"type":"contains","path":P,"text":S},
+{"type":"image_openable","path":P}, {"type":"exit_code_zero"}
+(a tool in this task ran with exit_code 0). After EVERY tool call
+the backend verifies declared artifacts/checks itself: a step whose
+artifacts exist non-empty and whose checks all pass is marked done
+automatically and the next step becomes doing (several steps may
+complete at once); a tool locking after 3 consecutive failures
+marks the current doing step failed. The observation reports these
+as plan_auto_updates with evidence. So once you declare
+artifacts/checks, do NOT call plan_update_step for bookkeeping;
+use it only to correct a wrong automatic status. Artifacts must be
+outputs produced during this task: a stale file from an earlier
+task does not count until rewritten. Steps without declarations
+behave as before (manual plan_update_step).
 Cost guardrail for web access: if web_search or web_fetch fails, do
 NOT detour into the sandbox with exec_command curling various APIs to
 verify the same thing more than twice. If search is unavailable,
@@ -628,6 +653,105 @@ class SandboxClient:
         return {"ok": True, "note": "no sandbox open"}
 
 
+# --- Plan step acceptance checks ------------------------------------
+# A step may declare artifacts (output paths) and checks (programmatic
+# acceptance). The executor verifies them inside the sandbox after
+# every tool call and advances the plan itself, so the model does not
+# spend rounds on plan_update_step bookkeeping. Existence/quality
+# that can be formalized is checked here; subjective quality stays
+# with the model. Supported check types are listed in SYSTEM_PROMPT.
+PLAN_CHECK_TYPES = ("file_exists", "min_size", "csv_rows", "contains",
+                    "image_openable", "exit_code_zero")
+
+_PLAN_CHECK_SCRIPT = r'''
+import json, os, sys
+spec = json.loads(sys.argv[1])
+root = sys.argv[2]
+out = {}
+for item in spec:
+    evidence, signatures, passed = [], {}, True
+    for path in item.get("artifacts") or []:
+        full = os.path.join(root, path)
+        if os.path.isfile(full) and os.path.getsize(full) > 0:
+            st = os.stat(full)
+            signatures[path] = [st.st_size, st.st_mtime]
+            evidence.append("%s exists (%d bytes)" % (path, st.st_size))
+        else:
+            passed = False
+            evidence.append("%s missing or empty" % path)
+    for check in item.get("checks") or []:
+        ctype, path = check.get("type"), check.get("path") or ""
+        full = os.path.join(root, path) if path else ""
+        if path and os.path.isfile(full):
+            st = os.stat(full)
+            signatures[path] = [st.st_size, st.st_mtime]
+        try:
+            if ctype == "file_exists":
+                ok = os.path.isfile(full)
+                evidence.append("%s %s" % (path, "exists" if ok else "missing"))
+            elif ctype == "min_size":
+                size = os.path.getsize(full) if os.path.isfile(full) else 0
+                ok = size >= int(check.get("bytes") or 0)
+                evidence.append("%s size %d >= %s: %s" % (
+                    path, size, check.get("bytes"), ok))
+            elif ctype == "csv_rows":
+                with open(full, encoding="utf-8", errors="replace") as fh:
+                    rows = sum(1 for line in fh if line.strip()) - 1
+                rows = max(rows, 0)
+                if check.get("rows") is not None:
+                    ok = rows == int(check["rows"])
+                    evidence.append("%s csv data rows %d == %s: %s" % (
+                        path, rows, check["rows"], ok))
+                else:
+                    ok = rows >= int(check.get("min_rows") or 0)
+                    evidence.append("%s csv data rows %d >= %s: %s" % (
+                        path, rows, check.get("min_rows"), ok))
+            elif ctype == "contains":
+                with open(full, encoding="utf-8", errors="replace") as fh:
+                    ok = str(check.get("text") or "") in fh.read()
+                evidence.append("%s contains %r: %s" % (
+                    path, check.get("text"), ok))
+            elif ctype == "image_openable":
+                try:
+                    from PIL import Image
+                    with Image.open(full) as img:
+                        img.verify()
+                    ok = True
+                except ImportError:
+                    with open(full, "rb") as fh:
+                        magic = fh.read(12)
+                    ok = magic.startswith((b"\x89PNG", b"\xff\xd8",
+                                           b"GIF8", b"RIFF"))
+                evidence.append("%s image openable: %s" % (path, ok))
+            elif ctype == "exit_code_zero":
+                ok = True  # judged backend-side from tool results
+                evidence.append("exit_code_zero judged by backend")
+            else:
+                ok = False
+                evidence.append("unknown check type %r" % (ctype,))
+        except Exception as exc:
+            ok = False
+            evidence.append("%s check %s failed: %s" % (path, ctype, exc))
+        passed = passed and ok
+    out[str(item["seq"])] = {"passed": passed, "evidence": evidence,
+                             "signatures": signatures}
+print(json.dumps(out))
+'''
+
+
+def plan_check_command(spec, root="/workspace"):
+    """Shell command running the acceptance checker in the sandbox.
+
+    spec: [{seq, artifacts: [scoped paths], checks: [{type, path
+    (scoped), ...}]}]. Prints one JSON line keyed by seq.
+    """
+    return ("python3 -c \"import base64,sys;exec(base64.b64decode("
+            "sys.argv[3]).decode())\" {} {} {}".format(
+                shlex.quote(json.dumps(spec)), shlex.quote(root),
+                shlex.quote(base64.b64encode(
+                    _PLAN_CHECK_SCRIPT.encode("utf-8")).decode("ascii"))))
+
+
 class AgentSession:
     """One conversation: its own log file, plan file, sandbox directory."""
 
@@ -647,6 +771,12 @@ class AgentSession:
         # derived from the persisted log so restarts continue it.
         self._tool_index = self._last_tool_index()
         self.tool_index_by_call_id = {}
+        # Plan acceptance: artifact signatures captured when a plan is
+        # created, so stale files from earlier tasks do not count as
+        # this task's output until rewritten. exit_code_zero checks
+        # pass once any tool in this task ran with exit_code 0.
+        self._plan_baseline = {}
+        self._saw_exit_code_zero = False
 
     def emit(self, event_type, **fields):
         if self.event_sink:
@@ -668,16 +798,195 @@ class AgentSession:
         self.log("plans", data)
         return data
 
+    def scoped_path(self, path):
+        """File-tool path -> path relative to the sandbox /workspace.
+
+        Canonical forms: "name.py" -> sessions/<id>/name.py (exec cwd),
+        "shared/name.py" -> shared/name.py, "/workspace/..." absolute
+        forms resolve to the same real locations exec sees. Other
+        absolute paths are rejected instead of silently rewritten.
+        """
+        p = (path or "").strip()
+        if p.startswith("/workspace/"):
+            p = p[len("/workspace/"):]
+        elif p.startswith("workspace/"):
+            p = p[len("workspace/"):]
+        elif p.startswith("/"):
+            raise ValueError(
+                "absolute path {!r} is outside /workspace; use a bare "
+                "relative path (session directory) or shared/<name> "
+                "for shared files".format(path))
+        if p.startswith("./"):
+            p = p[2:]
+        if p.startswith(("sessions/", "shared/")):
+            return p
+        return "sessions/{}/{}".format(self.conversation_id, p)
+
+    @staticmethod
+    def _normalize_steps(steps):
+        """Keep artifacts/checks declarations additive and well-typed."""
+        out = []
+        for step in steps or []:
+            if not isinstance(step, dict):
+                continue
+            step = dict(step)
+            artifacts = step.get("artifacts") or []
+            if isinstance(artifacts, str):
+                artifacts = [artifacts]
+            step["artifacts"] = [str(a) for a in artifacts if a]
+            checks = step.get("checks") or []
+            if isinstance(checks, dict):
+                checks = [checks]
+            step["checks"] = [dict(c) for c in checks
+                              if isinstance(c, dict) and c.get("type")]
+            out.append(step)
+        return out
+
+    def _plan_check_spec(self, plan, statuses=("todo", "doing")):
+        """Checker spec for declared steps in the given statuses."""
+        spec = []
+        for step in plan.get("steps", []):
+            if step.get("status") not in statuses:
+                continue
+            if not step.get("artifacts") and not step.get("checks"):
+                continue
+            checks = []
+            for check in step.get("checks") or []:
+                check = dict(check)
+                if check.get("path"):
+                    try:
+                        check["path"] = self.scoped_path(check["path"])
+                    except ValueError:
+                        check["path"] = check["path"].lstrip("/")
+                checks.append(check)
+            artifacts = []
+            for path in step.get("artifacts") or []:
+                try:
+                    artifacts.append(self.scoped_path(path))
+                except ValueError:
+                    artifacts.append(path.lstrip("/"))
+            spec.append({"seq": step.get("seq"), "artifacts": artifacts,
+                         "checks": checks})
+        return spec
+
+    def _run_plan_checks(self, spec):
+        """Run the acceptance checker in the sandbox; {} on failure."""
+        if not spec:
+            return {}
+        try:
+            result = self.sandbox.exec(plan_check_command(spec), 60)
+        except Exception:
+            return {}
+        if not isinstance(result, dict) or result.get("error"):
+            return {}
+        stdout = (result.get("stdout") or "").strip().splitlines()
+        if not stdout:
+            return {}
+        try:
+            return json.loads(stdout[-1])
+        except ValueError:
+            return {}
+
     def create_plan(self, steps, termination_criteria=""):
+        steps = self._normalize_steps(steps)
         data = self.read_plans()
         plan = {"plan_id": len(data["plans"]) + 1, "steps": steps,
                 "termination_criteria": termination_criteria or ""}
+        # Baseline: signatures of declared files as they are NOW, so
+        # pre-existing stale outputs do not auto-complete steps.
+        spec = self._plan_check_spec(
+            plan, statuses=("todo", "doing", "done", "failed"))
+        baseline = {}
+        for seq, res in self._run_plan_checks(spec).items():
+            for path, sig in (res.get("signatures") or {}).items():
+                baseline[path] = sig
+        self._plan_baseline = baseline
+        self._saw_exit_code_zero = False
         data["plans"].append(plan)
         self.write_plans(data)
         if plan["plan_id"] not in self.plans_touched:
             self.plans_touched.append(plan["plan_id"])
         self.emit("plan", plan=plan, plans=self.touched_plans())
         return plan
+
+    def auto_advance_plan(self, tool_name="", failed=False,
+                          locked=False, exit_code=None):
+        """Verify declared artifacts/checks; advance plan statuses.
+
+        Called by the executor after every tool call. Steps (todo or
+        doing) whose artifacts exist non-empty, were produced during
+        this task (signature differs from the plan-creation baseline)
+        and whose checks all pass become done; several may complete
+        at once. A tool locking marks the current doing step failed.
+        Manual statuses (done/failed set by the model) are never
+        overridden. Returns [{seq, status, evidence}] for the
+        observation so the model sees what changed and why.
+        """
+        if exit_code == 0:
+            self._saw_exit_code_zero = True
+        if not self.plans_touched:
+            return []
+        data = self.read_plans()
+        plan = None
+        for candidate in data["plans"]:
+            if candidate["plan_id"] in self.plans_touched:
+                plan = candidate
+        if plan is None:
+            return []
+        steps = sorted(plan.get("steps", []),
+                       key=lambda s: s.get("seq") or 0)
+        updates = []
+        if locked:
+            for step in steps:
+                if step.get("status") == "doing":
+                    step["status"] = "failed"
+                    updates.append({
+                        "seq": step.get("seq"), "status": "failed",
+                        "evidence": "tool {} locked after {} "
+                                    "consecutive failures".format(
+                                        tool_name, MAX_TOOL_ATTEMPTS)})
+                    break
+        else:
+            spec = self._plan_check_spec(plan)
+            results = self._run_plan_checks(spec)
+            by_seq = {s.get("seq"): s for s in steps}
+            for item in spec:
+                res = results.get(str(item["seq"])) or {}
+                if not res.get("passed"):
+                    continue
+                # Freshness: every declared file must differ from
+                # its plan-creation baseline (rewritten this task).
+                stale = [p for p, sig in
+                         (res.get("signatures") or {}).items()
+                         if self._plan_baseline.get(p) == sig]
+                if stale:
+                    continue
+                step = by_seq.get(item["seq"])
+                if step is None or step.get("status") not in (
+                        "todo", "doing"):
+                    continue
+                checks = step.get("checks") or []
+                if any(c.get("type") == "exit_code_zero"
+                       for c in checks) and not self._saw_exit_code_zero:
+                    continue
+                step["status"] = "done"
+                updates.append({"seq": item["seq"], "status": "done",
+                                "evidence": "; ".join(
+                                    res.get("evidence") or [])})
+        if updates and not any(s.get("status") == "doing"
+                               for s in steps):
+            for step in steps:
+                if step.get("status") == "todo":
+                    step["status"] = "doing"
+                    updates.append({"seq": step.get("seq"),
+                                    "status": "doing",
+                                    "evidence": "next step after "
+                                                "auto-advance"})
+                    break
+        if updates:
+            self.write_plans(data)
+            self.emit("plan", plan=plan, plans=self.touched_plans())
+        return updates
 
     def latest_plan(self):
         plans = self.read_plans()["plans"]
@@ -831,6 +1140,27 @@ def guarded_tool_invoke(session, name, args, invoke):
             "and is now LOCKED for the rest of this task; do "
             "not call it again, use other tools or terminate "
             "explaining the blockage.".format(name))
+    # Executor-side plan acceptance: verify declared artifacts/checks
+    # and advance statuses; report it in the observation so the model
+    # does not spend rounds on plan_update_step bookkeeping.
+    if name not in ("plan_create", "plan_set", "terminate"):
+        try:
+            updates = session.auto_advance_plan(
+                tool_name=name, failed=failed,
+                locked=bool(failed and count >= MAX_TOOL_ATTEMPTS),
+                exit_code=parsed.get("exit_code"))
+        except Exception:
+            updates = []
+        if updates:
+            parsed["plan_auto_updates"] = updates
+            parsed["plan_note"] = (
+                "Plan auto-advanced by backend acceptance checks: "
+                + "; ".join("step {} -> {} ({})".format(
+                    u["seq"], u["status"], u["evidence"])
+                    for u in updates)
+                + ". Do NOT call plan_update_step for bookkeeping; "
+                  "continue with the doing step, or terminate if "
+                  "all steps are done and criteria are met.")
     full = json.dumps(parsed, ensure_ascii=False)
     index = session.record_tool_result(name, args, full)
     session.emit("tool", tool=name, args=args, ok=not failed,
@@ -852,10 +1182,19 @@ def build_tools(session):
     def plan_create(steps_json: str,
                     termination_criteria: str = "") -> str:
         """Create a new plan for this message. steps_json: JSON list of
-        {"seq": int, "content": str, "status": "todo|doing|done|failed"}.
-        termination_criteria (required): the delivery standard decided
-        up front, artifact list plus verification for each. Once met,
-        terminate immediately without polishing. Returns the plan."""
+        {"seq": int, "content": str, "status": "todo|doing|done|failed",
+         "artifacts": [output paths this step must produce],
+         "checks": [{"type": "file_exists|min_size|csv_rows|contains|
+                     image_openable|exit_code_zero", "path": ...,
+                     "bytes"/"min_rows"/"text": ...}]}.
+        Declare artifacts/checks for every file-producing step: the
+        backend verifies them after each tool call and marks steps
+        done (next step doing) automatically, reporting
+        plan_auto_updates in the observation; do not then use
+        plan_update_step for bookkeeping. termination_criteria
+        (required): the delivery standard decided up front, artifact
+        list plus verification for each. Once met, terminate
+        immediately without polishing. Returns the plan."""
         return json.dumps(session.create_plan(
             json.loads(steps_json), termination_criteria),
             ensure_ascii=False)
@@ -889,31 +1228,7 @@ def build_tools(session):
         return json.dumps(session.sandbox.exec(wrapped, timeout),
                           ensure_ascii=False)
 
-    def scoped(path):
-        # File tools and exec share one filesystem rooted at the
-        # container's /workspace. Canonical forms:
-        #   "name.py"              -> sessions/<id>/name.py (exec cwd)
-        #   "shared/name.py"       -> shared/name.py
-        #   "/workspace/shared/name.py" and
-        #   "/workspace/sessions/<id>/name.py" resolve to the same
-        #   real locations exec sees (absolute prefix stripped, NOT
-        #   re-rooted under the session dir). Other absolute paths
-        #   are rejected instead of being silently rewritten.
-        p = (path or "").strip()
-        if p.startswith("/workspace/"):
-            p = p[len("/workspace/"):]
-        elif p.startswith("workspace/"):
-            p = p[len("workspace/"):]
-        elif p.startswith("/"):
-            raise ValueError(
-                "absolute path {!r} is outside /workspace; use a bare "
-                "relative path (session directory) or shared/<name> "
-                "for shared files".format(path))
-        if p.startswith("./"):
-            p = p[2:]
-        if p.startswith(("sessions/", "shared/")):
-            return p
-        return "sessions/{}/{}".format(session.conversation_id, p)
+    scoped = session.scoped_path
 
     @tool
     def read_file(path: str) -> str:
@@ -1109,8 +1424,29 @@ INTENT_PROMPT = """You are the intent judge for a sandboxed agent that CAN
 execute code and commands in its sandbox via tools (run_python,
 run_code, exec_command, read_file, write_file, create/close sandbox). Never claim the agent
 cannot run code. Judge the user's intent before anything else.
-Reply with ONLY a JSON object:
-{"needs_plan": true/false, "intent": "one sentence"}
+Reply with ONLY a JSON object. Intent judgment and plan creation
+are ONE call: when needs_plan is true, include the full plan in the
+same reply so no second model round is spent creating it:
+{"needs_plan": true, "intent": "one sentence",
+ "plan": {"steps": [{"seq": 1, "content": "...", "status": "doing",
+                     "artifacts": ["shared/<output>"],
+                     "checks": [{"type": "file_exists",
+                                 "path": "shared/<output>"}]}],
+          "termination_criteria": "delivery standard: exact artifact
+          list plus how each is verified; once met, terminate
+          immediately without polishing"}}
+{"needs_plan": false, "intent": "one sentence", "plan": null}
+Plan rules: 2-6 concrete steps, first step status "doing", rest
+"todo". Every file-producing step declares "artifacts" (output
+paths; bare name = session directory, "shared/<name>" = shared
+directory) and "checks" (programmatic acceptance the backend
+verifies automatically after each tool call, marking steps done
+without bookkeeping rounds). Supported checks:
+{"type":"file_exists","path":P}, {"type":"min_size","path":P,
+"bytes":N}, {"type":"csv_rows","path":P,"min_rows":N} (data rows,
+header excluded), {"type":"contains","path":P,"text":S},
+{"type":"image_openable","path":P}, {"type":"exit_code_zero"}.
+Steps producing no files may omit artifacts/checks.
 needs_plan is true when the user asks to search the web, fetch a URL, run, execute, create, write,
 test, compute with code, or anything requiring tools or multiple steps.
 Exception: "is that the latest / up to date" follow-ups about a prior
@@ -1166,10 +1502,15 @@ def history_messages(history):
 
 def judge_intent(model, session, user_message, images=None, emit=None,
                  usage_tracker=None, history=None):
-    """First step for every message: intent + whether a plan is needed.
+    """First step: intent judgment AND plan creation in ONE call.
 
-    Streamed like every model call; its JSON deltas are token events
-    with stage="intent" (clients do not render them as the reply).
+    When needs_plan is true the same reply carries the full plan
+    (steps with artifacts/checks, termination_criteria), so the
+    ReAct loop does not spend its first round on plan_create.
+    Simple questions return plan=None and are answered directly
+    with no plan shown. Streamed like every model call; its JSON
+    deltas are token events with stage="intent" (clients do not
+    render them as the reply).
     """
     try:
         reply = stream_model(
@@ -1181,12 +1522,19 @@ def judge_intent(model, session, user_message, images=None, emit=None,
         text = _chunk_text(reply)
         start, end = text.find("{"), text.rfind("}")
         verdict = json.loads(text[start:end + 1])
+        plan = verdict.get("plan")
+        if not (isinstance(plan, dict)
+                and isinstance(plan.get("steps"), list)
+                and plan["steps"]):
+            plan = None
         verdict = {"needs_plan": bool(verdict.get("needs_plan")),
                    "intent": str(verdict.get("intent", "")),
-                   "direct_answer": str(verdict.get("direct_answer", ""))}
+                   "direct_answer": str(verdict.get("direct_answer", "")),
+                   "plan": plan if verdict.get("needs_plan") else None}
     except Exception as exc:
         verdict = {"needs_plan": True, "intent": "",
-                   "direct_answer": "", "judge_error": str(exc)}
+                   "direct_answer": "", "plan": None,
+                   "judge_error": str(exc)}
     session.log("intent", verdict)
     return verdict
 
@@ -1408,10 +1756,31 @@ def run_agent(model, session, user_message, max_cycles=MAX_CYCLES,
     tools = build_tools(session)
     tools_by_name = {t.name: t for t in tools}
     bound = model.bind_tools(tools)
+    # Intent+plan merged: the plan arrived with the intent verdict,
+    # create it now (emits the plan event for the frontend) and tell
+    # the loop not to spend a round recreating it. Without a plan in
+    # the verdict (parse fallback), the loop creates one as before.
+    plan_note = ""
+    if verdict.get("plan"):
+        created = session.create_plan(
+            verdict["plan"].get("steps") or [],
+            verdict["plan"].get("termination_criteria") or "")
+        plan_note = (
+            "\n\nA plan was already created together with the intent "
+            "judgment (plan_id {}): {}\nTermination criteria: {}\n"
+            "Do NOT call plan_create again; start executing the "
+            "doing step now. Declared artifacts/checks are verified "
+            "by the backend after each tool call and steps advance "
+            "automatically (see plan_auto_updates); do not use "
+            "plan_update_step for bookkeeping.".format(
+                created["plan_id"],
+                json.dumps(created["steps"], ensure_ascii=False),
+                created["termination_criteria"]))
     messages = ([SystemMessage(content=SYSTEM_PROMPT)]
                 + history_messages(history)
                 + [HumanMessage(content=_multimodal(
-                    "Intent: {}\n\n{}".format(verdict["intent"], user_message),
+                    "Intent: {}\n\n{}{}".format(
+                        verdict["intent"], user_message, plan_note),
                     images))])
     session.log("user", user_message)
     progress = []
