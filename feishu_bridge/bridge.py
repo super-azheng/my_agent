@@ -91,6 +91,35 @@ class ConversationMap:
         return conv
 
 
+class HistoryStore:
+    """Per-chat completed turns, persisted.
+
+    The agent backend is stateless about history: POST /chat takes a
+    client-sent `history` array of prior turns (the web UI sends it).
+    The bridge must do the same, or every Feishu message is turn one.
+    """
+
+    def __init__(self, state_dir, limit=20, max_chars=4000):
+        self._state = JsonState(os.path.join(state_dir, "history.json"))
+        self.limit = limit
+        self.max_chars = max_chars
+        self._lock = threading.Lock()
+
+    def get(self, chat_id):
+        return list(self._state.get(chat_id) or [])
+
+    def append_turn(self, chat_id, user_text, assistant_text):
+        if not assistant_text:
+            return
+        with self._lock:
+            turns = list(self._state.get(chat_id) or [])
+            turns.append({"role": "user",
+                          "content": user_text[:self.max_chars]})
+            turns.append({"role": "assistant",
+                          "content": assistant_text[:self.max_chars]})
+            self._state.set(chat_id, turns[-self.limit:])
+
+
 class Dedup:
     """Processed message_ids, persisted with a bounded size.
 
@@ -186,10 +215,11 @@ class AgentClient:
         with urllib.request.urlopen(req, timeout=self.timeout) as resp:
             return json.loads(resp.read().decode())
 
-    def start_chat(self, conversation_id, message):
+    def start_chat(self, conversation_id, message, history=None):
         result = self._call("POST", "/chat", {
             "conversation_id": conversation_id,
             "message": message,
+            "history": history or [],
             "model": self.model,
         })
         return result["task_id"]
@@ -348,6 +378,7 @@ class Bridge:
         self.feishu = feishu
         self.agent = agent
         self.conversations = ConversationMap(state_dir)
+        self.history = HistoryStore(state_dir)
         self.dedup = Dedup(state_dir)
         self.bot_open_id = bot_open_id
         self.poll_interval = poll_interval
@@ -383,8 +414,14 @@ class Bridge:
                 parsed["chat_id"], agg.render())
             conversation_id = self.conversations.conversation_id(
                 parsed["chat_id"])
-            task_id = self.agent.start_chat(conversation_id, parsed["text"])
+            task_id = self.agent.start_chat(
+                conversation_id, parsed["text"],
+                history=self.history.get(parsed["chat_id"]))
             self._poll_until_done(task_id, agg, card_message_id)
+            if agg.status in ("done", "stopped"):
+                self.history.append_turn(
+                    parsed["chat_id"], parsed["text"],
+                    (agg.summary or agg.reply).strip())
         except Exception as exc:  # never die silently in the thread
             agg.status = "error"
             agg.error = "{}: {}".format(type(exc).__name__, exc)[:300]

@@ -160,8 +160,8 @@ class FakeAgent:
         self.pages = pages  # list of poll responses
         self.started = []
 
-    def start_chat(self, conversation_id, message):
-        self.started.append((conversation_id, message))
+    def start_chat(self, conversation_id, message, history=None):
+        self.started.append((conversation_id, message, history or []))
         return "task-1"
 
     def poll_events(self, task_id, after=0):
@@ -207,8 +207,9 @@ def test_full_flow_ack_poll_final_edit(tmp_path):
     assert feishu.updated
     assert "搞定了" in card_text(feishu.updated[-1][1])
     # chat_id mapped to a stable conversation id.
-    conv, message = agent.started[0]
+    conv, message, history = agent.started[0]
     assert conv.startswith("feishu-") and message == "你好"
+    assert history == []  # first turn: no prior history
 
 
 def test_duplicate_event_starts_one_task(tmp_path):
@@ -223,7 +224,7 @@ def test_duplicate_event_starts_one_task(tmp_path):
 
 def test_agent_failure_becomes_error_card(tmp_path):
     class BoomAgent(FakeAgent):
-        def start_chat(self, conversation_id, message):
+        def start_chat(self, conversation_id, message, history=None):
             raise ConnectionError("backend down")
 
     feishu, bridge, started = run_bridge(
@@ -246,3 +247,56 @@ def test_poll_timeout_becomes_error_card(tmp_path):
     bridge.handle_event = lambda e: _sync_handle(bridge, e)
     assert bridge.handle_event(make_event())
     assert "超时" in card_text(feishu.updated[-1][1])
+
+
+def test_second_turn_carries_history(tmp_path):
+    # Backend history is client-sent; bridge must send prior turns or
+    # every Feishu message is turn one (2026-12-12 bug).
+    agent = FakeAgent([
+        {"status": "done", "events": [
+            {"seq": 1, "type": "terminate",
+             "result": {"summary": "能，9001-9010 已映射"}}]},
+        {"status": "done", "events": [
+            {"seq": 1, "type": "terminate",
+             "result": {"summary": "你刚问端口"}}]},
+    ])
+    feishu, bridge, started = run_bridge(
+        tmp_path, agent, make_event(text="能暴露端口吗", message_id="om_a"))
+    assert started
+    assert bridge.handle_event(
+        make_event(text="我刚问了什么", message_id="om_b"))
+    conv1, _, hist1 = agent.started[0]
+    conv2, _, hist2 = agent.started[1]
+    assert conv1 == conv2
+    assert hist1 == []
+    assert hist2 == [
+        {"role": "user", "content": "能暴露端口吗"},
+        {"role": "assistant", "content": "能，9001-9010 已映射"},
+    ]
+
+
+def test_history_persists_across_bridge_restart(tmp_path):
+    agent = FakeAgent([{"status": "done", "events": [
+        {"seq": 1, "type": "terminate", "result": {"summary": "ok"}}]}])
+    run_bridge(tmp_path, agent, make_event(message_id="om_a"))
+    # New Bridge instance on same state dir = container restart.
+    agent2 = FakeAgent([{"status": "done", "events": [
+        {"seq": 1, "type": "terminate", "result": {"summary": "ok2"}}]}])
+    run_bridge(tmp_path, agent2,
+               make_event(text="第二轮", message_id="om_b"))
+    assert agent2.started[0][2] == [
+        {"role": "user", "content": "你好"},
+        {"role": "assistant", "content": "ok"},
+    ]
+
+
+def test_history_capped(tmp_path):
+    from bridge import HistoryStore
+    store = HistoryStore(str(tmp_path), limit=4, max_chars=5)
+    for i in range(5):
+        store.append_turn("oc_1", "问题{}".format(i), "回答{}".format(i))
+    turns = store.get("oc_1")
+    assert len(turns) == 4
+    assert turns[-1] == {"role": "assistant", "content": "回答4"}
+    store.append_turn("oc_1", "x" * 100, "y" * 100)
+    assert len(store.get("oc_1")[-1]["content"]) == 5
