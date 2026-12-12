@@ -38,12 +38,12 @@ DEFAULT_TIMEOUT = 30
 MAX_TIMEOUT = 120
 MAX_OUTPUT_CHARS = 20000
 STORAGE_LIMIT_BYTES = int(os.environ.get("SANDBOX_STORAGE_BYTES", str(5 * 1024**3)))
-# Predefined exposed port range: host 18080-18099 -> container 8080-8099.
+# Predefined exposed port range: host 9001-9010 -> container 8080-8089.
 # The agent picks a free container port dynamically; mapping is fixed here
 # (trusted layer) so the agent needs no host/docker permission.
-EXPOSED_HOST_PORT_START = int(os.environ.get("SANDBOX_EXPOSED_HOST_PORT_START", "18080"))
+EXPOSED_HOST_PORT_START = int(os.environ.get("SANDBOX_EXPOSED_HOST_PORT_START", "9001"))
 EXPOSED_CONTAINER_PORT_START = int(os.environ.get("SANDBOX_EXPOSED_CONTAINER_PORT_START", "8080"))
-EXPOSED_PORT_COUNT = int(os.environ.get("SANDBOX_EXPOSED_PORT_COUNT", "20"))
+EXPOSED_PORT_COUNT = int(os.environ.get("SANDBOX_EXPOSED_PORT_COUNT", "10"))
 PUBLIC_HOST = os.environ.get("SANDBOX_PUBLIC_HOST", "8.153.158.112")
 
 

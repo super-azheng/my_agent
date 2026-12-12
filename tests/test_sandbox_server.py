@@ -41,11 +41,11 @@ def test_exposed_port_range_mapped_and_env_injected(srv, monkeypatch):
     srv.create_sandbox()
     args = captured["args"]
     mappings = [args[i + 1] for i, a in enumerate(args) if a == "-p"]
-    assert mappings == [f"{18080 + i}:{8080 + i}" for i in range(20)]
+    assert mappings == [f"{9001 + i}:{8080 + i}" for i in range(10)]
     envs = [args[i + 1] for i, a in enumerate(args) if a == "-e"]
     exposed = [e for e in envs if e.startswith("EXPOSED_PORTS=")][0]
     assert exposed == "EXPOSED_PORTS=" + ",".join(
-        f"{8080 + i}:{18080 + i}" for i in range(20))
+        f"{8080 + i}:{9001 + i}" for i in range(10))
     assert any(e.startswith("PUBLIC_HOST=") for e in envs)
 
 
