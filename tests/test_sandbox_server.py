@@ -30,6 +30,25 @@ def test_single_sandbox_limit(srv, monkeypatch):
     assert srv.sandboxes == {}
 
 
+def test_exposed_port_range_mapped_and_env_injected(srv, monkeypatch):
+    captured = {}
+
+    def fake_docker(args, timeout=60):
+        captured["args"] = args
+        return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(srv, "run_docker", fake_docker)
+    srv.create_sandbox()
+    args = captured["args"]
+    mappings = [args[i + 1] for i, a in enumerate(args) if a == "-p"]
+    assert mappings == [f"{18080 + i}:{8080 + i}" for i in range(20)]
+    envs = [args[i + 1] for i, a in enumerate(args) if a == "-e"]
+    exposed = [e for e in envs if e.startswith("EXPOSED_PORTS=")][0]
+    assert exposed == "EXPOSED_PORTS=" + ",".join(
+        f"{8080 + i}:{18080 + i}" for i in range(20))
+    assert any(e.startswith("PUBLIC_HOST=") for e in envs)
+
+
 def test_path_escape_rejected(srv, tmp_path):
     (tmp_path / "abc123abc123").mkdir()
     with pytest.raises(ValueError):

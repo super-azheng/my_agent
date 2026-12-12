@@ -38,6 +38,20 @@ DEFAULT_TIMEOUT = 30
 MAX_TIMEOUT = 120
 MAX_OUTPUT_CHARS = 20000
 STORAGE_LIMIT_BYTES = int(os.environ.get("SANDBOX_STORAGE_BYTES", str(5 * 1024**3)))
+# Predefined exposed port range: host 18080-18099 -> container 8080-8099.
+# The agent picks a free container port dynamically; mapping is fixed here
+# (trusted layer) so the agent needs no host/docker permission.
+EXPOSED_HOST_PORT_START = int(os.environ.get("SANDBOX_EXPOSED_HOST_PORT_START", "18080"))
+EXPOSED_CONTAINER_PORT_START = int(os.environ.get("SANDBOX_EXPOSED_CONTAINER_PORT_START", "8080"))
+EXPOSED_PORT_COUNT = int(os.environ.get("SANDBOX_EXPOSED_PORT_COUNT", "20"))
+PUBLIC_HOST = os.environ.get("SANDBOX_PUBLIC_HOST", "8.153.158.112")
+
+
+def exposed_port_pairs():
+    return [
+        (EXPOSED_CONTAINER_PORT_START + i, EXPOSED_HOST_PORT_START + i)
+        for i in range(EXPOSED_PORT_COUNT)
+    ]
 
 SANDBOX_ID_RE = re.compile(r"^[a-f0-9]{12}$")
 sandboxes = {}  # id -> {"created_at": float}
@@ -88,9 +102,16 @@ def create_sandbox():
     # Container runs as uid 1000; make the workspace writable by it.
     for path in (ws, ws / ".home", ws / ".cache"):
         os.chown(path, 1000, 1000)
+    port_args = []
+    for container_port, host_port in exposed_port_pairs():
+        port_args += ["-p", f"{host_port}:{container_port}"]
+    exposed_env = ",".join(f"{c}:{h}" for c, h in exposed_port_pairs())
     result = run_docker([
         "run", "-d",
         "--name", container_name(sandbox_id),
+        *port_args,
+        "-e", f"EXPOSED_PORTS={exposed_env}",
+        "-e", f"PUBLIC_HOST={PUBLIC_HOST}",
         "--network", os.environ.get("SANDBOX_NETWORK", "sandbox-net"),
         # Only egress is the whitelist proxy (npm / pip / git domains).
         "-e", "HTTP_PROXY=http://172.30.0.1:8766",

@@ -105,6 +105,15 @@ filesystem; follow these exactly):
   resolves to that real location. Never invent other absolute paths
   (e.g. /tmp/... or /home/...) for file tools; they are not the
   session/shared directories exec sees.
+Web services you build can be exposed to the user: container ports
+8080-8099 are pre-mapped to host ports 18080-18099 (env EXPOSED_PORTS
+lists container:host pairs, PUBLIC_HOST is the public IP). To serve:
+pick a free container port from 8080 up (check with ss -tln or try
+binding), start the service detached so it survives the exec session:
+setsid nohup <cmd> > /workspace/service-<port>.log 2>&1 < /dev/null &
+then self-test with curl -s http://127.0.0.1:<container_port>/ and
+report the public URL http://<PUBLIC_HOST>:<host_port> to the user.
+Never bind other ports expecting public access; only 8080-8099 map out.
 For pip installs use the Tsinghua mirror:
 pip install -i https://pypi.tuna.tsinghua.edu.cn/simple <pkg>
 (it is also the configured default index). No CJK font is installed
