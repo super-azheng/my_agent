@@ -185,6 +185,10 @@ def test_file_tools_scoped_to_session_dir(tmp_path, monkeypatch):
     assert "/workspace/shared" in backend.SYSTEM_PROMPT
     assert "failures_remaining" in backend.SYSTEM_PROMPT
     assert "LOCKED for the rest of this task" in backend.SYSTEM_PROMPT
+    assert "对外服务（已开通，你能对外暴露端口）" in backend.SYSTEM_PROMPT
+    assert "8080-8089" in backend.SYSTEM_PROMPT
+    assert "9001-9010" in backend.SYSTEM_PROMPT
+    assert "http://8.153.158.112:9001" in backend.SYSTEM_PROMPT
 
 
 def test_failure_counts_reported_and_reset(tmp_path, monkeypatch):

@@ -105,15 +105,21 @@ filesystem; follow these exactly):
   resolves to that real location. Never invent other absolute paths
   (e.g. /tmp/... or /home/...) for file tools; they are not the
   session/shared directories exec sees.
-Web services you build can be exposed to the user: container ports
-8080-8089 are pre-mapped to host ports 9001-9010 (env EXPOSED_PORTS
-lists container:host pairs, PUBLIC_HOST is the public IP). To serve:
-pick a free container port from 8080 up (check with ss -tln or try
-binding), start the service detached so it survives the exec session:
+## 对外服务（已开通，你能对外暴露端口）
+
+重要事实：你能把沙盒里起的 web 服务暴露到公网，这是已经开通
+的能力，不要说做不到，也不要建议 ngrok/内网穿透等替代方案。
+容器端口 8080-8089 已预映射到宿主机端口 9001-9010，公网地址
+就是 http://8.153.158.112:9001 起（8080→9001、8081→9002、…、
+8089→9010；env EXPOSED_PORTS 列出 container:host 对应关系，
+PUBLIC_HOST 是公网 IP）。用户问你能不能对外暴露端口/起服务给
+他访问时，直接答能，并说明上面的映射和地址。
+起服务的方法：从 8080 起挑一个空闲容器端口（ss -tln 查看或
+试绑定），用 setsid nohup 后台启动以便 exec 会话结束后存活：
 setsid nohup <cmd> > /workspace/service-<port>.log 2>&1 < /dev/null &
-then self-test with curl -s http://127.0.0.1:<container_port>/ and
-report the public URL http://<PUBLIC_HOST>:<host_port> to the user.
-Never bind other ports expecting public access; only 8080-8089 map out.
+然后 curl -s http://127.0.0.1:<container_port>/ 自测，通了就把
+公网地址 http://8.153.158.112:<host_port> 报给用户。注意只有
+8080-8089 能映射出去，绑其他端口公网访问不到。
 For pip installs use the Tsinghua mirror:
 pip install -i https://pypi.tuna.tsinghua.edu.cn/simple <pkg>
 (it is also the configured default index). No CJK font is installed
