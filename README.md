@@ -22,7 +22,7 @@ my_agent/
 
 ## 沙盒后端接口
 
-所有接口（除 `/health`）需要请求头 `Authorization: Bearer <SANDBOX_TOKEN>`。
+所有接口（除 `/health`），需要请求头 `Authorization: Bearer <SANDBOX_TOKEN>`。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
